@@ -444,7 +444,7 @@ published = assets.publish(path="models/current", extra_files=["feature/scaler.p
 restored = assets.rollback(path="models/current")
 ```
 
-The default release path is the pipeline version. Publication includes all valid `training/` files, removing that category prefix, and the explicit extra files, retaining their category paths. For example, `training/model.pkl` becomes `model.pkl` and `feature/scaler.pkl` remains `feature/scaler.pkl`. Extra entries must be distinct committed files; directories, URLs, wildcards, unknown files and mapped-name collisions are rejected before writes. With explicit local binding, supply `release_bucket_name` as well as the training bucket name.
+The default release path is the pipeline version. Publication places all valid `training/` files and explicitly selected extra files at the root of the release path, using each file's basename. For example, `training/model.pkl` and `feature/scaler.pkl` become `models/current/model.pkl` and `models/current/scaler.pkl`. Existing releases and backups retain the paths recorded in their manifests, so consumers may encounter the previous layout after a rollback. Extra entries must be distinct committed files; directories, URLs, wildcards, unknown files and mapped-name collisions are rejected before writes. With explicit local binding, supply `release_bucket_name` as well as the training bucket name.
 
 Publication holds workspace and release-manifest ownership in that order. It first copies and verifies the entire previous release, including extra files, into the single `backup/{release_path}` group. Only a committed complete backup can be rolled back. The candidate replaces the live files and removes obsolete managed members before committing the release manifest. Repeating an identical file set, content and provenance does not rotate the backup. Changes to extra files count as a new release. Publication does not register an assets checkpoint.
 
@@ -469,7 +469,7 @@ class Models:
         bundle = read_release(self.bucket, "models/current")
         candidate = (
             pickle.loads(bundle.files["model.pkl"]),
-            pickle.loads(bundle.files["feature/scaler.pkl"]),
+            pickle.loads(bundle.files["scaler.pkl"]),
         )
         self.current = candidate
 ```

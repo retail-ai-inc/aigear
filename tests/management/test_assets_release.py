@@ -42,7 +42,7 @@ def test_publish_maps_training_and_extra_files_backup_and_rollback_preserve_orig
     produce(project, b'one')
     first = assets.publish(extra_files=['feature/scaler.pkl'])
     assert first.backup_uri is None
-    assert {file.path for file in first.files} == {'model.pkl', 'feature/scaler.pkl'}
+    assert {file.path for file in first.files} == {'model.pkl', 'scaler.pkl'}
     initial = manifest(assets)
     assert assets.publish(extra_files=['feature/scaler.pkl']).operation_id == first.operation_id
     produce(project, b'two')
@@ -51,13 +51,13 @@ def test_publish_maps_training_and_extra_files_backup_and_rollback_preserve_orig
     assert second.backup_uri and backup.committed
     assert {file.source_object.key for file in backup.files} == {file.source_object.key for file in initial.files}
     assert assets._release_bucket.read_bytes('backup/v1/model.pkl') == b'model-one'
-    assert assets._release_bucket.read_bytes('backup/v1/feature/scaler.pkl') == b'scaler-one'
+    assert assets._release_bucket.read_bytes('backup/v1/scaler.pkl') == b'scaler-one'
     assert assets._release_bucket.read_bytes('v1/model.pkl') == b'model-two'
     backup_generation = assets._release_bucket.get_metadata('backup/v1/manifest.json').generation
     result = assets.rollback()
     assert result.operation_status == 'completed'
     assert assets._release_bucket.read_bytes('v1/model.pkl') == b'model-one'
-    assert assets._release_bucket.read_bytes('v1/feature/scaler.pkl') == b'scaler-one'
+    assert assets._release_bucket.read_bytes('v1/scaler.pkl') == b'scaler-one'
     assert assets._release_bucket.get_metadata('backup/v1/manifest.json').generation == backup_generation
     assert assets.rollback().operation_id == result.operation_id
     assert [file.producer_run_id for file in manifest(assets).files] == [file.producer_run_id for file in backup.files]
@@ -70,10 +70,36 @@ def test_extra_file_removal_changes_release_and_full_backup_retains_scaler(proje
     result = assets.publish()
     assert [file.path for file in result.files] == ['model.pkl']
     with pytest.raises(ObjectNotFound):
-        assets._release_bucket.get_metadata('v1/feature/scaler.pkl')
-    assert assets._release_bucket.read_bytes('backup/v1/feature/scaler.pkl') == b'scaler-one'
+        assets._release_bucket.get_metadata('v1/scaler.pkl')
+    assert assets._release_bucket.read_bytes('backup/v1/scaler.pkl') == b'scaler-one'
     assets.rollback()
-    assert assets._release_bucket.read_bytes('v1/feature/scaler.pkl') == b'scaler-one'
+    assert assets._release_bucket.read_bytes('v1/scaler.pkl') == b'scaler-one'
+
+
+def test_publish_replaces_legacy_paths_and_rollback_restores_them(project, monkeypatch):
+    from aigear.management.release import ReleaseManager, read_release
+
+    assets = project[-1]
+    produce(project, b'one')
+    select = ReleaseManager._select
+
+    def select_legacy(self, workspace, extras, *, flatten_paths, validate=True):
+        return select(self, workspace, extras, flatten_paths=False, validate=validate)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(ReleaseManager, '_select', select_legacy)
+        assets.publish(path='models/current', extra_files=['feature/scaler.pkl'])
+
+    bucket = assets._release_bucket
+    assets.publish(path='models/current', extra_files=['feature/scaler.pkl'])
+    assert set(read_release(bucket, 'models/current').files) == {'model.pkl', 'scaler.pkl'}
+    with pytest.raises(ObjectNotFound):
+        bucket.get_metadata('models/current/feature/scaler.pkl')
+
+    assets.rollback(path='models/current')
+    assert set(read_release(bucket, 'models/current').files) == {'model.pkl', 'feature/scaler.pkl'}
+    with pytest.raises(ObjectNotFound):
+        bucket.get_metadata('models/current/scaler.pkl')
 
 
 def test_custom_path_requires_matching_rollback_path(project):
@@ -152,7 +178,7 @@ def test_failed_candidate_can_rollback_from_complete_backup_without_finishing_pu
     result = assets.rollback()
     assert result.operation_status == 'completed'
     assert assets._release_bucket.read_bytes('v1/model.pkl') == b'model-one'
-    assert assets._release_bucket.read_bytes('v1/feature/scaler.pkl') == b'scaler-one'
+    assert assets._release_bucket.read_bytes('v1/scaler.pkl') == b'scaler-one'
     assert assets._ownership().read()[0].pending_operation is None
 
 
@@ -179,7 +205,7 @@ def test_publication_stages_resume_one_fixed_operation_with_complete_backup(proj
                     or (stage == 'final_commit' and key == 'v1/manifest.json' and value.get('pending_operation') is None))
             elif not faulted and name == 'copy_blob':
                 match = ((stage == 'backup_copy' and client is release) or (stage == 'candidate_copy' and client is source))
-            elif not faulted and stage == 'obsolete_cleanup' and name == 'delete' and key == 'v1/feature/scaler.pkl':
+            elif not faulted and stage == 'obsolete_cleanup' and name == 'delete' and key == 'v1/scaler.pkl':
                 match = True
             if match: faulted = True
             if match and not after: raise OSError('interrupted before ' + stage)
@@ -196,9 +222,9 @@ def test_publication_stages_resume_one_fixed_operation_with_complete_backup(proj
     assert result.operation_id == failure.value.operation_id
     assert release.read_bytes('v1/model.pkl') == b'model-two'
     assert release.read_bytes('backup/v1/model.pkl') == b'model-one'
-    assert release.read_bytes('backup/v1/feature/scaler.pkl') == b'scaler-one'
+    assert release.read_bytes('backup/v1/scaler.pkl') == b'scaler-one'
     assert manifest(assets, 'backup/v1').committed
-    assert not release.list_metadata('v1/feature/scaler.pkl')
+    assert not release.list_metadata('v1/scaler.pkl')
     assert assets._ownership().read()[0].pending_operation is None
 
 
@@ -223,7 +249,7 @@ def test_rollback_copy_interruption_keeps_backup_and_is_resumable(project, monke
         assets.rollback()
     assets.rollback()
     assert source.read_bytes('v1/model.pkl') == b'model-one'
-    assert source.read_bytes('v1/feature/scaler.pkl') == b'scaler-one'
+    assert source.read_bytes('v1/scaler.pkl') == b'scaler-one'
     assert source.get_metadata('backup/v1/manifest.json').generation == before
 
 
@@ -264,7 +290,7 @@ def test_training_extra_mapping_collision_is_rejected_before_release_io(project)
     produce(project, b'one'); config, feature, model, assets = project
     with workflow_step('v1', 'training', config):
         feature.download('scaler.pkl')
-        model.get_local_path('feature/scaler.pkl').write_bytes(b'other'); model.upload('feature/scaler.pkl')
+        model.get_local_path('nested/scaler.pkl').write_bytes(b'other'); model.upload('nested/scaler.pkl')
     with pytest.raises(ValueError): assets.publish(extra_files=['feature/scaler.pkl'])
     assert assets._release_client is None
 
@@ -311,7 +337,7 @@ def test_backup_commit_response_loss_still_removes_old_backup_extras(project, mo
     monkeypatch.setattr(assets._release_bucket, 'write_bytes', interrupted)
     with pytest.raises(OperationIncomplete): assets.publish()
     assets.publish()
-    assert assets._release_bucket.list_metadata('backup/v1/feature/scaler.pkl') == []
+    assert assets._release_bucket.list_metadata('backup/v1/scaler.pkl') == []
     assert assets._release_bucket.read_bytes('backup/v1/model.pkl') == b'model-two'
 
 

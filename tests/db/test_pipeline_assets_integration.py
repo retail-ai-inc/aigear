@@ -83,7 +83,7 @@ def test_failed_cloud_checkpoints_retire_restore_publish_rollback_and_consumer(s
     first_release = assets.publish(extra_files=['feature/scaler.json'])
     def consume():
         bundle = read_release(release, 'v1')
-        return (json.loads(bundle.files['model.json'])['version'], json.loads(bundle.files['feature/scaler.json'])['version'])
+        return (json.loads(bundle.files['model.json'])['version'], json.loads(bundle.files['scaler.json'])['version'])
     current = consume()
     assert current == (1, 1)
     assert {file.producer_run_id for file in first_release.files} == {initial.run_id}

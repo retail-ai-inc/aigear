@@ -190,6 +190,7 @@ class PendingOperation(Contract):
     backup_manifest_generation: Optional[Generation] = None
     release_path: Optional[ReleasePath] = None
     extra_files: List[ArtifactPath] = Field(default_factory=list)
+    flatten_release_paths: bool = False  # Older pending publications keep their original target paths.
     predecessor_operation_id: Optional[Text] = None
     cleanup_targets: List[ObjectVersion] = Field(default_factory=list)
     error: Optional[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]] = None

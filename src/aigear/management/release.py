@@ -115,7 +115,7 @@ class ReleaseManager:
         self.backup_prefix = 'backup/' + self.prefix
         self.backup_key = manifest_key(self.backup_prefix)
 
-    def _select(self, workspace, extras, *, validate=True):
+    def _select(self, workspace, extras, *, flatten_paths, validate=True):
         records = []
         selected = set()
         for name, step in workspace.steps.items():
@@ -125,7 +125,10 @@ class ReleaseManager:
             if validate:
                 valid_step(workspace, name, self.source_bucket, workspace_prefix(self.assets.pipeline_version))
             for file in files:
-                path = file.path[len('training/'):] if file.path.startswith('training/') else file.path
+                if flatten_paths:
+                    path = file.path.rsplit('/', 1)[-1]
+                else:
+                    path = file.path.removeprefix('training/')
                 records.append(ReleaseFile(path=path, size=file.size, crc32c=file.crc32c, generation=file.generation,
                     source_path=file.path, source_object=ObjectVersion(key=f'{workspace_prefix(self.assets.pipeline_version)}/{file.path}', generation=file.generation),
                     step_name=name, inputs=step.inputs, producer_run_id=step.producer_run_id,
@@ -192,7 +195,7 @@ class ReleaseManager:
                 raise SnapshotConflict('Retry cannot change the fixed publication selection', phase='resume')
             return self._execute(operation)
         self._idle(workspace)
-        files = self._select(workspace, extras)
+        files = self._select(workspace, extras, flatten_paths=True)
         current_meta, current = _read(self.bucket, self.key)
         backup_meta, backup = _read(self.bucket, self.backup_key)
         if (current and current.pending_operation) or (backup and backup.pending_operation):
@@ -217,7 +220,7 @@ class ReleaseManager:
             expected.append(ObjectExpectation(key=self.backup_key, generation=backup_meta.generation if backup_meta else None))
         expected.append(ObjectExpectation(key=self.key, generation=current_meta.generation if current_meta else None))
         operation = PendingOperation(operation_id=uuid4().hex, kind='publish', phase='preparing',
-            release_path=self.prefix, extra_files=extras, started_at=datetime.now(timezone.utc),
+            release_path=self.prefix, extra_files=extras, flatten_release_paths=True, started_at=datetime.now(timezone.utc),
             source=FixedManifest(object=ObjectVersion(key=RunOwnership(self.source_bucket, self.assets.pipeline_version).key, generation=generation), manifest=workspace.model_copy(deep=True)),
             previous_targets=previous, expected_targets=expected)
         workspace.pending_operation = operation
@@ -363,7 +366,8 @@ class ReleaseManager:
                     source_pipeline_version=self.assets.pipeline_version, files=[], operation_status='incomplete', operation_id=operation.operation_id)) from exc
 
     def _resume(self, operation):
-        desired = (self._select(operation.source.manifest, operation.extra_files, validate=False) if operation.kind == 'publish'
+        desired = (self._select(operation.source.manifest, operation.extra_files,
+                    flatten_paths=operation.flatten_release_paths, validate=False) if operation.kind == 'publish'
                    else [file.model_copy(deep=True) for file in operation.source.manifest.files])
         meta, current = _read(self.bucket, self.key)
         if (current and current.pending_operation is None and meta.metadata.get('aigear_operation') == operation.operation_id
@@ -378,7 +382,7 @@ class ReleaseManager:
             self.assets._clear_operation(operation)
             return self._info(operation.operation_id, current, backup_available=operation.kind == 'rollback' or bool(self._prior(operation, self.key) or self._prior(operation, self.backup_key)))
         if operation.kind == 'publish':
-            self._select(operation.source.manifest, operation.extra_files)
+            self._select(operation.source.manifest, operation.extra_files, flatten_paths=operation.flatten_release_paths)
         self._reserve(operation)
         prior = self._prior(operation, self.key)
         if operation.kind == 'publish' and prior and operation.phase in {'preparing', 'backup'}:
@@ -414,7 +418,8 @@ class ReleaseManager:
         for cleanup in operation.cleanup_targets:
             self._delete(operation, cleanup.key, cleanup.generation)
         if operation.kind == 'publish':
-            self._select(operation.source.manifest, operation.extra_files)  # Recheck pinned inputs before committing.
+            # Recheck pinned inputs before committing.
+            self._select(operation.source.manifest, operation.extra_files, flatten_paths=operation.flatten_release_paths)
         else:
             source_meta = self.bucket.get_metadata(operation.source.object.key)
             if source_meta.generation != operation.source.object.generation:
@@ -484,7 +489,8 @@ class ReleaseManager:
                     known[path] = ArtifactObject(path='training/' + path, generation=progress.target.generation,
                         size=progress.size, crc32c=progress.crc32c)
             recorded = {item.target.key: item for item in pending.progress}
-            candidates = {file.path: file for file in self._select(pending.source.manifest, pending.extra_files, validate=False)}
+            candidates = {file.path: file for file in self._select(pending.source.manifest, pending.extra_files,
+                          flatten_paths=pending.flatten_release_paths, validate=False)}
             # Writes whose responses were lost can be identified by their operation metadata.
             for expected in pending.expected_targets:
                 if not expected.key.startswith(self.prefix + '/') or expected.key == self.key:
