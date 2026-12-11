@@ -7,7 +7,7 @@ from aigear.common.lifecycle_log import emit_lifecycle_log
 from aigear.common.logger import Logging
 from aigear.common.loading_module import LoadModule
 from aigear.common.run_log_context import RunLogContext
-from aigear.common.asset_runtime import workflow_step
+from aigear.common.asset_runtime import run_local_pipeline, workflow_step
 from aigear.service.grpc.grpc_service import grpc_service
 
 
@@ -23,6 +23,19 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
         if not pipeline_config:
             logger.error(f"No config found for version: {pipeline_version}")
             return False
+        expected_steps = [name for name, settings in pipeline_config.items()
+                          if isinstance(settings, dict) and settings.get("pipeline_step")]
+        if not step_name and expected_steps:
+            try:
+                def execute(name):
+                    module_path = pipeline_config[name]["pipeline_step"]
+                    LoadModule(module_path).load_module()(pipeline_version=pipeline_version)
+
+                run_local_pipeline(pipeline_version, aigear_config, expected_steps, execute)
+                return True
+            except Exception as exc:
+                logger.error(f"Error while executing pipeline {pipeline_version}: {exc}")
+                return False
         module_path = pipeline_config.get(step_name, {}).get("pipeline_step")
         if not module_path:
             logger.error(
@@ -36,7 +49,8 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
             if ctx:
                 step_started_at = time.monotonic()
                 emit_lifecycle_log("pipeline_step_started", ctx)
-            with workflow_step(pipeline_version, step_name, aigear_config) as execute:
+            with workflow_step(pipeline_version, step_name, aigear_config,
+                               expected_steps=expected_steps) as execute:
                 if execute:
                     function_module = LoadModule(module_path).load_module()
                     function_module(pipeline_version=pipeline_version)
@@ -86,7 +100,7 @@ def get_argument() -> argparse.Namespace:
         "--step",
         default="",
         help="Step name (e.g. fetch_data). "
-        "The full module path is looked up from env.json.",
+        "Omit to run all configured workflow steps in order.",
     )
 
     grpc_parser = subparsers.add_parser("grpc", help="Run a gRPC model service")

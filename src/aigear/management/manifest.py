@@ -112,6 +112,7 @@ class Execution(Contract):
     status: Literal["running", "waiting", "succeeded", "failed", "finalizing"]
     current_step: Optional[Text] = None
     step_attempt_token: Optional[Text] = None
+    expected_steps: List[Text] = Field(default_factory=list)
     committed_steps: List[Text] = Field(default_factory=list)
     # A dispatch can be redelivered, but only one process may claim its attempt.
     worker_token: Optional[Text] = None
@@ -123,6 +124,7 @@ class Execution(Contract):
     def validate_attempt(self):
         if (self.current_step is None) != (self.step_attempt_token is None):
             raise ValueError("Current step and attempt token must be recorded together")
+        _unique(self.expected_steps, "expected execution steps")
         _unique(self.committed_steps, "committed execution steps")
         return self
 

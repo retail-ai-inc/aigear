@@ -100,7 +100,11 @@ class AssetManagement:
 
     def get_local_path(self, local_file_name: str) -> Path:
         path = artifact_path(f"{self.data_type}/{local_file_name}")
-        target = resolve_under(self.local_asset_path / self.pipeline_version, path)
+        context = self._context(required=False)
+        root = self.local_asset_path / self.pipeline_version
+        if context is not None:
+            root = resolve_under(root, f".staging/{context.worker}")
+        target = resolve_under(root, path)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 

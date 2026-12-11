@@ -8,7 +8,7 @@ from aigear.cli.task_running import run_workflow
 @pytest.fixture(autouse=True)
 def isolate_ownership_in_logging_unit_tests():
     from contextlib import nullcontext
-    with patch('aigear.cli.task_running.workflow_step', side_effect=lambda *args: nullcontext(True)):
+    with patch('aigear.cli.task_running.workflow_step', side_effect=lambda *args, **kwargs: nullcontext(True)):
         yield
 
 

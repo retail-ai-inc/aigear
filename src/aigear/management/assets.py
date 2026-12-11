@@ -163,7 +163,7 @@ class Assets:
         values = self._logical_snapshots()
         return [self._info(snapshot, operation=operation) for _, snapshot, operation in
                 sorted(values, key=lambda value: (-value[1].registered_at.timestamp(), value[1].run_id))
-                if include_trash or snapshot.location == 'assets']
+                if snapshot.committed and (include_trash or snapshot.location == 'assets')]
 
     def _logical_snapshots(self):
         from aigear.management.snapshot_transfer import _same_members
@@ -455,6 +455,14 @@ class Assets:
         current.pending_operation = None
         ownership._write(current, generation, 'operation-complete')
 
+    @staticmethod
+    def _is_complete_run(manifest):
+        execution = manifest.execution
+        return (execution is not None and manifest.last_run_id == execution.run_id
+                and execution.status == 'succeeded' and manifest.pending_step is None
+                and bool(execution.expected_steps)
+                and set(execution.expected_steps).issubset(execution.committed_steps))
+
     def register(self):
         return self._with_terminal_recovery(self._register)
 
@@ -465,16 +473,17 @@ class Assets:
         if manifest.pending_operation:
             if manifest.pending_operation.kind != 'register':
                 raise OperationIncomplete('Another workspace operation is pending', phase='register')
-            if context is None and manifest.execution.status in {'running', 'waiting'}:
+            if context is None and manifest.execution and manifest.execution.status in {'running', 'waiting'}:
                 raise ExecutionConflict('An active run owns pending registration', phase='register')
             return self._resume_register(manifest.pending_operation)
-        if context is None and manifest.execution and manifest.execution.status in {'running', 'waiting', 'finalizing'}:
-            raise ExecutionConflict('Registration requires the active workflow context', phase='register')
-        if manifest.pending_step and (manifest.pending_step.writes_started or manifest.pending_step.outputs):
-            raise InvalidArtifact('Pending outputs cannot be registered', phase='register')
-        run_id = manifest.execution.run_id if context else manifest.last_run_id
-        if run_id is None or manifest.execution is None:
-            raise SnapshotNotFound('No completed or active run to register', phase='register')
+        execution = manifest.execution
+        if execution is None or manifest.last_run_id != execution.run_id:
+            raise SnapshotNotFound('No completed run to register', phase='register')
+        if execution.status in {'running', 'waiting', 'finalizing'}:
+            raise ExecutionConflict('Registration requires a completed run', phase='register')
+        if not self._is_complete_run(manifest):
+            raise InvalidArtifact('Registration requires a complete successful pipeline run', phase='register')
+        run_id = execution.run_id
         selected = {name: step for name, step in manifest.steps.items() if step.outputs}
         prefix = snapshot_prefix('assets', self.pipeline_version, run_id, manifest.execution.run_started_at)
         key = manifest_key(prefix)
@@ -520,16 +529,21 @@ class Assets:
         return self._resume_register(operation)
 
     def _resume_register(self, operation, *, sealing=False):
+        source = operation.source.manifest
+        run_id = source.last_run_id
         try:
+            if not self._is_complete_run(source):
+                self._abort_registration(operation)
+                raise InvalidArtifact('Fixed registration source is not a complete successful run', phase='register')
             return self._continue_register(operation, sealing=sealing)
         except AssetError as exc:
             exc.operation_id = exc.operation_id or operation.operation_id
-            exc.partial_result = exc.partial_result or {'run_id': operation.source.manifest.execution.run_id,
+            exc.partial_result = exc.partial_result or {'run_id': run_id,
                 'operation_id': operation.operation_id, 'phase': operation.phase}
             raise
         except Exception as exc:
             raise OperationIncomplete('Snapshot registration is incomplete', operation_id=operation.operation_id,
-                phase=operation.phase, cause=exc, partial_result={'run_id': operation.source.manifest.execution.run_id}) from exc
+                phase=operation.phase, cause=exc, partial_result={'run_id': run_id}) from exc
 
     def _validate_register_source(self, operation):
         source = operation.source.manifest

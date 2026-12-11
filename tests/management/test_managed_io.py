@@ -257,3 +257,36 @@ def test_cyclic_and_missing_lineage_cannot_be_consumed(project):
             observed_object=ObjectVersion(key='running/v1/feature/x', generation=producer.outputs[0].generation))]
         with pytest.raises(InvalidArtifact):
             valid_step(manifest, 'producer', m['feature'].bucket_client, 'running/v1')
+
+@pytest.mark.parametrize('first_step_succeeds', [True, False])
+def test_step_upload_never_reuses_another_attempt_staging(project, first_step_succeeds):
+    from aigear import Assets
+
+    config, managers = project
+    feature = managers['feature']
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+
+    def stage_old_output():
+        with workflow_step('v1', 'features', config):
+            staged = feature.get_local_path('x')
+            staged.write_bytes(b'old')
+            if not first_step_succeeds:
+                raise RuntimeError('stopped before upload')
+            feature.upload('x')
+
+    if first_step_succeeds:
+        stage_old_output()
+    else:
+        with pytest.raises(RuntimeError, match='stopped before upload'):
+            stage_old_output()
+
+    with pytest.raises(FileNotFoundError):
+        with workflow_step('v1', 'features', config):
+            feature.upload('x')
+
+    assert ownership.read()[0].execution.status == 'failed'
+    with pytest.raises(InvalidArtifact, match='complete successful'):
+        Assets('v1', project_id='project', bucket_name='train', bucket_on=False).register()
+    with workflow_step('v1', 'features', config):
+        put(feature, 'x', b'new')
+    assert feature.download('x').read_bytes() == b'new'

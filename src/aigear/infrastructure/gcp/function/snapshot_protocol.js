@@ -106,6 +106,14 @@ async function abortRegistration(store, operation) {
 }
 
 export async function completeRegistration(store, operation) {
+  const source = operation.source.manifest;
+  const execution = source.execution;
+  if (execution?.status !== 'succeeded' || source.last_run_id !== execution.run_id || source.pending_step
+      || !execution.expected_steps?.length
+      || !execution.expected_steps.every(step => execution.committed_steps.includes(step))) {
+    await abortRegistration(store, operation);
+    throw new ExecutionConflict('Fixed registration source is not a complete successful run');
+  }
   if (operation.phase === 'cleaning') {
     await abortRegistration(store, operation);
     throw new ExecutionConflict('Registration was aborted after a source conflict');

@@ -12,7 +12,7 @@ from aigear.management.asset_errors import ExecutionConflict
 from aigear.management.release import read_release
 
 
-def test_failed_cloud_checkpoints_retire_restore_publish_rollback_and_consumer(stores, tmp_path, monkeypatch):
+def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores, tmp_path, monkeypatch):
     source, release = stores
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr(asset, 'RealGCS', lambda *args: source)
@@ -36,24 +36,20 @@ def test_failed_cloud_checkpoints_retire_restore_publish_rollback_and_consumer(s
         for key, value in dict(AIGEAR_OWNER_TOKEN=e.owner_token, AIGEAR_STEP_ATTEMPT_TOKEN=e.step_attempt_token,
             AIGEAR_RUN_ID=e.run_id, AIGEAR_PIPELINE_VERSION='v1', AIGEAR_STEP_NAME=name, AIGEAR_TRAIN_BUCKET='train').items():
             monkeypatch.setenv(key, value)
-        with asset_runtime.workflow_step('v1', name, config):
+        with asset_runtime.workflow_step('v1', name, config, expected_steps=['preprocessing', 'training']):
             return body()
 
     cloud_step('preprocessing', lambda: save(feature, 'scaler.json', 1))
     assert assets.list() == []
-    first = cloud_step('save_features', assets.register)
     def train_one():
         feature.download('scaler.json')
         save(model, 'model.json', 1)
     cloud_step('training', train_one)
-    second = cloud_step('save_model', assets.register)
-    assert first.registered_at == second.registered_at and len(assets.list()) == 1
-    with pytest.raises(RuntimeError):
-        cloud_step('after_checkpoint', lambda: (_ for _ in ()).throw(RuntimeError('execution failed')))
+    assert assets.list() == []
     e = ownership.read()[0].execution
-    ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=False, seal=assets._seal_run)
-    assert assets.get(initial.run_id).sealed
-    assert ownership.read()[0].execution.status == 'failed'
+    ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=True, seal=assets._seal_run)
+    first = assets.register()
+    assert first.sealed
     for key in ['AIGEAR_OWNER_TOKEN', 'AIGEAR_STEP_ATTEMPT_TOKEN', 'AIGEAR_RUN_ID', 'AIGEAR_PIPELINE_VERSION',
                 'AIGEAR_STEP_NAME', 'AIGEAR_TRAIN_BUCKET']:
         monkeypatch.delenv(key)
