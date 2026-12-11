@@ -391,3 +391,70 @@ def test_same_bucket_release_rejects_reserved_or_legacy_object_conflicts(project
     assert result.release_uri.endswith('/v1')
     assert assets._bucket.read_bytes('v1/model.pkl') == b'model-one'
     assert model.download('model.pkl').read_bytes() == b'model-one'
+
+def test_rollback_cannot_use_previous_error_during_publish_retry(project, monkeypatch):
+    assets = project[-1]
+    produce(project, b'one')
+    assets.publish()
+    produce(project, b'two')
+    original_copy = assets._bucket.copy_blob
+    attempts = 0
+
+    def candidate_copy(*args, **kwargs):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OSError('candidate interrupted')
+        with pytest.raises(ExecutionConflict, match='publisher must have stopped'):
+            assets.rollback()
+        with pytest.raises(ExecutionConflict, match='active executor'):
+            assets.publish()
+        return original_copy(*args, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', candidate_copy)
+    with pytest.raises(OperationIncomplete):
+        assets.publish()
+    assert assets.publish().operation_status == 'completed'
+    assert attempts == 2
+
+def test_publish_retry_cannot_take_over_active_copy(project, monkeypatch):
+    assets = project[-1]
+    produce(project, b'one')
+    copy = assets._bucket.copy_blob
+    attempts = []
+
+    def copy_with_retry(*args, **kwargs):
+        attempts.append(assets._ownership().read()[0].pending_operation.executor_token)
+        with pytest.raises(ExecutionConflict, match='active executor'):
+            assets.publish()
+        return copy(*args, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', copy_with_retry)
+    assert assets.publish().operation_status == 'completed'
+    assert len(attempts) == 1 and attempts[0]
+    assert not assets._ownership().read()[0].pending_operation
+
+
+def test_release_executor_recovery_checks_identity_and_stopped_status(project, monkeypatch):
+    from aigear.management.release import ReleaseManager
+
+    assets = project[-1]
+    produce(project, b'one')
+    with monkeypatch.context() as crash:
+        def stop_after_reservation(self, operation):
+            raise KeyboardInterrupt
+
+        crash.setattr(ReleaseManager, '_execute', stop_after_reservation)
+        with pytest.raises(KeyboardInterrupt):
+            assets.publish()
+
+    operation = assets._ownership().read()[0].pending_operation
+    manager = ReleaseManager(assets)
+    with pytest.raises(ExecutionConflict, match='not confirmed stopped'):
+        manager.recover_stopped_executor(operation.operation_id, operation.executor_token,
+                                         confirm_stopped=lambda: False)
+    with pytest.raises(ExecutionConflict, match='executor changed'):
+        manager.recover_stopped_executor(operation.operation_id, 'other', confirm_stopped=lambda: True)
+    manager.recover_stopped_executor(operation.operation_id, operation.executor_token,
+                                     confirm_stopped=lambda: True)
+    assert assets.publish().operation_id == operation.operation_id

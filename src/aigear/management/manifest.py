@@ -177,6 +177,8 @@ class VerifiedObject(Contract):
 
 class PendingOperation(Contract):
     operation_id: Text
+    progress_revision: Counter = 0
+    executor_token: Optional[Identifier] = None
     kind: Literal["register", "seal", "retire", "restore", "publish", "rollback"]
     phase: Text
     source: FixedManifest

@@ -193,7 +193,7 @@ class ReleaseManager:
             self._pending(operation, workspace)
             if operation.kind != 'publish' or operation.extra_files != extras:
                 raise SnapshotConflict('Retry cannot change the fixed publication selection', phase='resume')
-            return self._execute(operation)
+            return self._retry(operation)
         self._idle(workspace)
         files = self._select(workspace, extras, flatten_paths=True)
         current_meta, current = _read(self.bucket, self.key)
@@ -219,7 +219,7 @@ class ReleaseManager:
                 generation=self._expect(self.bucket, f'{self.backup_prefix}/{file.path}', old_backup.get(file.path))) for file in current.files]
             expected.append(ObjectExpectation(key=self.backup_key, generation=backup_meta.generation if backup_meta else None))
         expected.append(ObjectExpectation(key=self.key, generation=current_meta.generation if current_meta else None))
-        operation = PendingOperation(operation_id=uuid4().hex, kind='publish', phase='preparing',
+        operation = PendingOperation(operation_id=uuid4().hex, kind='publish', phase='preparing', executor_token=uuid4().hex,
             release_path=self.prefix, extra_files=extras, flatten_release_paths=True, started_at=datetime.now(timezone.utc),
             source=FixedManifest(object=ObjectVersion(key=RunOwnership(self.source_bucket, self.assets.pipeline_version).key, generation=generation), manifest=workspace.model_copy(deep=True)),
             previous_targets=previous, expected_targets=expected)
@@ -229,7 +229,9 @@ class ReleaseManager:
 
     def _guard(self, operation):
         workspace, _ = self._control()
-        if workspace.pending_operation is None or workspace.pending_operation.operation_id != operation.operation_id:
+        pending = workspace.pending_operation
+        if (pending is None or (pending.operation_id, pending.executor_token, pending.progress_revision)
+                != (operation.operation_id, operation.executor_token, operation.progress_revision)):
             raise ExecutionConflict('Workspace operation owner changed', phase='ownership')
         for fixed in [operation.source, *operation.previous_targets]:
             if isinstance(fixed.manifest, WorkspaceManifest) and fixed.manifest.execution and fixed.manifest.execution.status in {'running', 'waiting'}:
@@ -344,6 +346,28 @@ class ReleaseManager:
                 if file.path not in retained:
                     self._delete(operation, f'{self.backup_prefix}/{file.path}', file.generation)
 
+    def _retry(self, operation):
+        if operation.executor_token is not None:
+            raise ExecutionConflict('Release operation already has an active executor', phase='resume')
+        operation.executor_token = uuid4().hex
+        operation.error = None
+        self.assets._persist_operation(operation)
+        return self._execute(operation)
+
+    def recover_stopped_executor(self, operation_id, executor_token, *, confirm_stopped):
+        """Release a crashed executor without discarding its durable progress."""
+        if not executor_token or not confirm_stopped():
+            raise ExecutionConflict('Release executor is not confirmed stopped', phase='recover')
+        workspace, generation = self._control()
+        pending = workspace.pending_operation
+        if (pending is None or pending.kind not in {'publish', 'rollback'}
+                or (pending.operation_id, pending.executor_token) != (operation_id, executor_token)):
+            raise ExecutionConflict('Release executor changed', phase='recover')
+        pending.executor_token = None
+        pending.error = 'executor-stopped'
+        pending.progress_revision += 1
+        RunOwnership(self.source_bucket, self.assets.pipeline_version)._write(workspace, generation, 'release-recovered')
+
     def _execute(self, operation):
         fields = {'operation_id': operation.operation_id, 'pipeline_version': self.assets.pipeline_version,
                   'phase': operation.phase, 'operation_kind': operation.kind}
@@ -352,15 +376,21 @@ class ReleaseManager:
             result = self._resume(operation)
             logger.info('asset_release_completed', extra={**fields, 'phase': 'completed'})
             return result
-        except Exception as exc:
+        except BaseException as exc:
             logger.warning('asset_release_incomplete', extra={**fields, 'phase': operation.phase, 'error_type': type(exc).__name__})
             try:
                 workspace, generation = self._control()
-                if workspace.pending_operation and workspace.pending_operation.operation_id == operation.operation_id:
+                if (workspace.pending_operation
+                        and workspace.pending_operation.operation_id == operation.operation_id
+                        and workspace.pending_operation.executor_token == operation.executor_token):
+                    workspace.pending_operation.executor_token = None
                     workspace.pending_operation.error = type(exc).__name__ + ':' + operation.phase
+                    workspace.pending_operation.progress_revision += 1
                     RunOwnership(self.source_bucket, self.assets.pipeline_version)._write(workspace, generation, 'release-incomplete')
             except Exception:
                 pass  # The original operation and cause remain authoritative.
+            if not isinstance(exc, Exception):
+                raise
             raise OperationIncomplete('Release operation is incomplete', operation_id=operation.operation_id,
                 phase=operation.phase, cause=exc, partial_result=ReleaseInfo(release_uri=f'gs://{self.assets._release_name}/{self.prefix}',
                     source_pipeline_version=self.assets.pipeline_version, files=[], operation_status='incomplete', operation_id=operation.operation_id)) from exc
@@ -452,10 +482,10 @@ class ReleaseManager:
         if pending:
             self._pending(pending, workspace)
             if pending.kind == 'rollback':
-                return self._execute(pending)
+                return self._retry(pending)
             if pending.kind != 'publish':
                 raise OperationIncomplete('Another workspace operation is pending', phase='rollback')
-            if pending.error is None:
+            if pending.executor_token is not None or pending.error is None:
                 raise ExecutionConflict('Original publisher must have stopped before rollback', phase='rollback')
         else:
             self._idle(workspace)
@@ -521,7 +551,7 @@ class ReleaseManager:
         versions = {path: self._expect(self.bucket, f'{self.prefix}/{path}', file) for path, file in known.items()}
         expected = [ObjectExpectation(key=f'{self.prefix}/{path}', generation=self._expect(self.bucket, f'{self.prefix}/{path}', known.get(path))) for path in paths]
         expected.append(ObjectExpectation(key=self.key, generation=current_meta.generation if current_meta else None))
-        operation = PendingOperation(operation_id=uuid4().hex, kind='rollback', phase='preparing', release_path=self.prefix,
+        operation = PendingOperation(operation_id=uuid4().hex, kind='rollback', phase='preparing', executor_token=uuid4().hex, release_path=self.prefix,
             predecessor_operation_id=pending.operation_id if pending else None, started_at=datetime.now(timezone.utc),
             source=FixedManifest(object=ObjectVersion(key=self.backup_key, generation=backup_meta.generation), manifest=backup),
             previous_targets=previous, expected_targets=expected,

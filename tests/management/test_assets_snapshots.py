@@ -276,3 +276,23 @@ def test_step_cleans_own_outputs_before_user_code(project):
 
     with pytest.raises(InvalidArtifact, match='complete successful'):
         assets.register()
+
+
+def test_pending_registration_cannot_overwrite_newer_progress(project, monkeypatch):
+    config, manager, assets = project
+    produce(config, manager)
+
+    def interrupted(*args, **kwargs):
+        raise OSError('copy interrupted')
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', interrupted)
+    with pytest.raises(OperationIncomplete):
+        assets.register()
+    stale = assets._ownership().read()[0].pending_operation
+    current = stale.model_copy(deep=True)
+    assets._persist_operation(current)
+    with pytest.raises(ExecutionConflict, match='progress changed'):
+        assets._persist_operation(stale)
+    with pytest.raises(ExecutionConflict):
+        assets._clear_operation(stale)
+    assert assets._ownership().read()[0].pending_operation.progress_revision == current.progress_revision

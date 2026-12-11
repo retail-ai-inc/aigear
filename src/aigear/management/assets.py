@@ -442,15 +442,20 @@ class Assets:
         current, generation = ownership.read()
         if current.pending_operation is None or current.pending_operation.operation_id != operation.operation_id:
             raise ExecutionConflict('Workspace operation changed', operation_id=operation.operation_id, phase='progress')
-        current.pending_operation = operation.model_copy(deep=True)
+        if current.pending_operation.progress_revision != operation.progress_revision:
+            raise ExecutionConflict('Workspace operation progress changed', operation_id=operation.operation_id, phase='progress')
+        next_revision = operation.progress_revision + 1
+        current.pending_operation = operation.model_copy(update={'progress_revision': next_revision}, deep=True)
         ownership._write(current, generation, 'operation-progress')
+        operation.progress_revision = next_revision
 
     def _clear_operation(self, operation):
         ownership = RunOwnership(self._bucket, self.pipeline_version)
         current, generation = ownership.read()
         if current.pending_operation is None:
             return
-        if current.pending_operation.operation_id != operation.operation_id:
+        if (current.pending_operation.operation_id, current.pending_operation.progress_revision) != (
+                operation.operation_id, operation.progress_revision):
             raise ExecutionConflict('Workspace operation changed', phase='complete')
         current.pending_operation = None
         ownership._write(current, generation, 'operation-complete')

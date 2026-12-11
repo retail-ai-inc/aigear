@@ -16,7 +16,7 @@ def resume_running_restore(assets, operation):
     bucket = assets._bucket
     ownership = RunOwnership(bucket, assets.pipeline_version)
     current, _ = ownership.read()
-    if current.pending_operation is None or current.pending_operation.operation_id != operation.operation_id:
+    if current.pending_operation is None or (current.pending_operation.operation_id, current.pending_operation.progress_revision) != (operation.operation_id, operation.progress_revision):
         raise ExecutionConflict('Running restore no longer owns the workspace', phase='restore')
     source = operation.source.manifest
     source_key = operation.source.object.key
@@ -66,7 +66,7 @@ def resume_running_restore(assets, operation):
         if bucket.get_metadata(source_key).generation != operation.source_manifest_generation:
             raise SnapshotConflict('Source manifest changed during restore', phase='restore')
         current, generation = ownership.read()
-        if current.pending_operation is None or current.pending_operation.operation_id != operation.operation_id:
+        if current.pending_operation is None or (current.pending_operation.operation_id, current.pending_operation.progress_revision) != (operation.operation_id, operation.progress_revision):
             raise ExecutionConflict('Restore operation changed', phase='commit')
         current.steps = {name: step.model_copy(deep=True) for name, step in source.steps.items()}
         for step in current.steps.values():
@@ -78,10 +78,12 @@ def resume_running_restore(assets, operation):
         current.restored_from = RestoredFrom(run_id=source.run_id, manifest=operation.source.object,
             operation_id=operation.operation_id, restored_at=operation.started_at)
         operation.phase = 'cleaning'
-        current.pending_operation = operation
+        next_revision = operation.progress_revision + 1
+        current.pending_operation = operation.model_copy(update={'progress_revision': next_revision})
         ownership._write(current, generation, 'restore-commit')
+        operation.progress_revision = next_revision
     current, _ = ownership.read()
-    if (current.pending_operation is None or current.pending_operation.operation_id != operation.operation_id
+    if (current.pending_operation is None or (current.pending_operation.operation_id, current.pending_operation.progress_revision) != (operation.operation_id, operation.progress_revision)
             or current.restored_from is None or current.restored_from.operation_id != operation.operation_id):
         raise ExecutionConflict('Restore commit changed', phase='cleaning')
     for member in current.committed_files():
