@@ -70,10 +70,50 @@ class RunOwnership:
             raise ExecutionConflict("Worker does not match", phase="ownership")
         return execution
 
+    @contextmanager
+    def external_read(self):
+        """Hold a shared reader token for the entire managed read."""
+        token = uuid4().hex
+        try:
+            self._update_reader(token, acquire=True)
+            yield
+        finally:
+            self._update_reader(token, acquire=False)
+
+    def _update_reader(self, token, *, acquire):
+        phase = "read-acquire" if acquire else "read-release"
+        for attempt in range(8):
+            try:
+                manifest, generation = self.read()
+                if acquire:
+                    if (manifest.pending_operation or manifest.pending_step
+                            or (manifest.execution and manifest.execution.status in _OCCUPIED)):
+                        raise ExecutionConflict("Workspace is occupied by a writer", phase=phase)
+                    if token in manifest.reader_tokens:
+                        return
+                    manifest.reader_tokens.append(token)
+                else:
+                    if token not in manifest.reader_tokens:
+                        return
+                    manifest.reader_tokens.remove(token)
+                self._write(manifest, generation, phase)
+                return
+            except ExecutionConflict as exc:
+                if attempt == 7 or not isinstance(exc.cause, (PreconditionFailed, VersionMismatch, ObjectNotFound)):
+                    raise
+
+    def recover_stopped_reader(self, token, *, confirm_stopped):
+        """Release exactly one abandoned reader after confirming it has stopped."""
+        if not confirm_stopped():
+            raise ExecutionConflict("Reader is not confirmed stopped", phase="read-release")
+        self._update_reader(token, acquire=False)
+
     def acquire(self, run_id, started_at):
         identifier(run_id)
         started_at = utc_datetime(started_at)
         manifest, generation = self.read()
+        if manifest.reader_tokens:
+            raise ExecutionConflict("Workspace has active readers", phase="acquire")
         if manifest.pending_operation or manifest.pending_step:
             raise ExecutionConflict("Workspace has pending work", phase="acquire")
         if manifest.execution and manifest.execution.status in _OCCUPIED:
@@ -114,7 +154,7 @@ class RunOwnership:
         return self._write(manifest, generation, "dispatch").execution
 
     @contextmanager
-    def claim(self, run_id, owner_token, step, attempt):
+    def claim(self, run_id, owner_token, step, attempt, *, expected_steps=None):
         """Claim once per process invocation. Context identity cannot be forged by run ID."""
         if _active.get() is not None:
             raise ExecutionConflict("An execution context is already active", phase="claim")
@@ -123,6 +163,11 @@ class RunOwnership:
         if (execution.status != "waiting" or execution.worker_token is not None
                 or step in execution.committed_steps):
             raise ExecutionConflict("Attempt has already been claimed", phase="claim")
+        if expected_steps is not None:
+            expected_steps = list(expected_steps)
+            if execution.expected_steps and execution.expected_steps != expected_steps:
+                raise ExecutionConflict("Pipeline step plan changed", phase="claim")
+            execution.expected_steps = expected_steps
         worker = uuid4().hex
         execution.worker_token, execution.status = worker, "running"
         manifest.pending_step = PendingStep(run_id=run_id, step_name=step, step_attempt_token=attempt)

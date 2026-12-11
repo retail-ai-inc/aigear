@@ -11,7 +11,7 @@ from aigear.common.asset_context import RunOwnership
 from aigear.db.bucket import LocalGCSMock, RealGCS
 from aigear.management.asset_errors import ExecutionConflict
 from aigear.management.asset_paths import local_asset_roots
-from aigear.management.managed_io import commit_step, fail_step
+from aigear.management.managed_io import cleanup_previous_outputs, commit_step, fail_step
 
 
 def training_bucket(config, pipeline_version):
@@ -28,7 +28,7 @@ def seal_run(bucket, manifest):
 
 
 @contextmanager
-def workflow_step(pipeline_version, step_name, config):
+def workflow_step(pipeline_version, step_name, config, *, expected_steps=None):
     bucket = training_bucket(config, pipeline_version)
     ownership = RunOwnership(bucket, pipeline_version)
     cloud = bool(os.environ.get("AIGEAR_OWNER_TOKEN") or os.environ.get("AIGEAR_STEP_ATTEMPT_TOKEN"))
@@ -55,17 +55,48 @@ def workflow_step(pipeline_version, step_name, config):
             run_id, owner, attempt = execution.run_id, execution.owner_token, execution.step_attempt_token
         success = False
         try:
-            with ownership.claim(run_id, owner, step_name, attempt) as context:
-                try:
-                    yield True
-                    commit_step(context)
-                    success = True
-                except BaseException:
-                    fail_step(context)
-                    raise
+            plan = expected_steps
+            if plan is None and not cloud:
+                plan = [step_name]
+            with _execute_step(ownership, run_id, owner, step_name, attempt, plan):
+                yield True
+            success = True
         finally:
             if not cloud and ownership.read()[0].pending_step is None:
                 ownership.finalize(run_id, owner, step_name, attempt, succeeded=success,
                                    seal=lambda manifest: seal_run(bucket, manifest))
+    finally:
+        bucket.close()
+
+@contextmanager
+def _execute_step(ownership, run_id, owner, step, attempt, expected_steps):
+    with ownership.claim(run_id, owner, step, attempt, expected_steps=expected_steps) as context:
+        try:
+            cleanup_previous_outputs(context)
+            yield
+            commit_step(context)
+        except BaseException:
+            fail_step(context)
+            raise
+
+
+def run_local_pipeline(pipeline_version, config, steps, execute):
+    """Run the configured steps under a single workspace owner."""
+    bucket = training_bucket(config, pipeline_version)
+    try:
+        ownership = RunOwnership(bucket, pipeline_version)
+        run = ownership.acquire(uuid4().hex, datetime.now(timezone.utc))
+        for step in steps:
+            attempt = ownership.prepare_step(run.run_id, run.owner_token, step)
+            succeeded = False
+            try:
+                with _execute_step(ownership, run.run_id, run.owner_token, step,
+                                   attempt.step_attempt_token, steps):
+                    execute(step)
+                succeeded = True
+            finally:
+                if (not succeeded or step == steps[-1]) and ownership.read()[0].pending_step is None:
+                    ownership.finalize(run.run_id, run.owner_token, step, attempt.step_attempt_token,
+                                       succeeded=succeeded, seal=lambda manifest: seal_run(bucket, manifest))
     finally:
         bucket.close()

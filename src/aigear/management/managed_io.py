@@ -101,6 +101,18 @@ def _delete(bucket, key, generation):
         raise ExecutionConflict("Cleanup target changed", phase="cleanup", cause=exc) from exc
 
 
+def cleanup_previous_outputs(context):
+    manifest, generation = context.current()
+    previous = manifest.steps.get(context.step)
+    if previous is None or not previous.outputs:
+        return
+    invalidate_downstream(manifest, context.step)
+    context.ownership._write(manifest, generation, "step-cleanup")
+    prefix = workspace_prefix(manifest.pipeline_version)
+    for output in previous.outputs:
+        _delete(context.ownership.bucket, f"{prefix}/{output.path}", output.generation)
+
+
 def commit_step(context):
     manifest, generation = context.current()
     if manifest.pending_operation is not None:

@@ -77,3 +77,47 @@ def test_native_management_cannot_reuse_old_artifact_outputs(supervisor):
     with pytest.raises(RuntimeError):
         guard.guard('claim', identity)
     assert state['generation'] == '9007199254740993'
+
+@pytest.mark.parametrize('lose_response', [False, True])
+def test_native_deployment_can_deliver_success_after_commit(supervisor, monkeypatch, lose_response):
+    import subprocess
+
+    guard, identity, state = supervisor
+    worker = guard.guard('claim', identity)
+    transport = guard.urlopen
+
+    def lose_one_commit_response(request, timeout):
+        response = transport(request, timeout)
+        if (lose_response and request.get_method() == 'POST'
+                and json.loads(request.data)['execution'].get('native_commit_worker') == worker):
+            raise TimeoutError('GCS committed but its response was lost')
+        return response
+
+    monkeypatch.setattr(guard, 'urlopen', lose_one_commit_response)
+    assert guard.guard('commit', identity, worker) == worker
+    generation = state['generation']
+    assert guard.guard('commit', identity, worker) == worker
+    assert state['generation'] == generation
+    with pytest.raises(RuntimeError):
+        guard.guard('commit', identity, 'another-worker')
+    protocol = SOURCE.with_name('asset_protocol.js').as_uri()
+    script = f"""
+import fs from 'node:fs';
+import {{ CloudRunProtocol }} from {json.dumps(protocol)};
+const {{ manifest, identity }} = JSON.parse(fs.readFileSync(0, 'utf8'));
+const store = {{
+  manifest,
+  async read() {{ return {{ manifest: structuredClone(this.manifest), generation: '1' }}; }},
+  async write(value) {{ this.manifest = structuredClone(value); return this.manifest; }},
+}};
+let sealed = 0;
+const run = new CloudRunProtocol(store);
+const seal = async () => {{ sealed++; }};
+await run.terminal(identity, true, seal);
+await run.terminal(identity, true, seal);
+console.log(JSON.stringify({{ status: store.manifest.execution.status, sealed }}));
+"""
+    result = subprocess.run(['node', '--input-type=module', '-e', script],
+                            input=json.dumps(dict(manifest=state['manifest'], identity=identity)),
+                            capture_output=True, text=True, check=True, timeout=20)
+    assert json.loads(result.stdout) == {'status': 'succeeded', 'sealed': 1}

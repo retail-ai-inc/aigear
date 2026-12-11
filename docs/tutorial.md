@@ -10,7 +10,7 @@ For a quick reference of all configuration parameters, see the [Configuration Gu
 
 Before starting, make sure the following tools are installed and authenticated:
 
-- **Python 3.9+** with `pip install -U aigear`
+- **Python 3.12+** with `pip install -U aigear`
 - **[Docker Desktop](https://www.docker.com/products/docker-desktop/)** — with **Kubernetes enabled** (Settings → Kubernetes → Enable Kubernetes)
 - **[gcloud CLI](https://cloud.google.com/sdk/docs/install)** — authenticated via `gcloud auth login`
 - **[kubectl](https://kubernetes.io/docs/tasks/tools/)** — for Kubernetes deployments

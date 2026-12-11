@@ -327,3 +327,46 @@ test('stopped-worker reconciliation removes only owned versions, preserves manif
   assert.equal(store.manifest.pending_step, null);
   assert.equal(store.manifest.steps.prepare.status, 'failed');
 });
+
+test('cloud dispatch respects a Python workspace reader reservation', async () => {
+  const store = new Store(), calls = [];
+  store.manifest.reader_tokens = ['external-reader'];
+  const protocol = new CloudRunProtocol(store);
+  const create = async identity => calls.push(identity);
+  await assert.rejects(dispatchManagedTask(protocol, task, null, create), /active readers/);
+  assert.equal(store.manifest.execution, null);
+  assert.equal(calls.length, 0);
+  store.manifest.reader_tokens = [];
+  await dispatchManagedTask(protocol, task, null, create);
+  assert.equal(calls.length, 1);
+});
+
+test('cloud dispatch loses CAS if a reader registers after its manifest read', async () => {
+  const store = new Store();
+  const write = store.write.bind(store);
+  store.write = async (manifest, generation) => {
+    store.manifest.reader_tokens = ['external-reader'];
+    store.generation = '1';
+    return write(manifest, generation);
+  };
+  const create = async () => assert.fail('VM must not be created');
+  await assert.rejects(dispatchManagedTask(new CloudRunProtocol(store), task, null, create), /CAS/);
+  assert.deepEqual(store.manifest.reader_tokens, ['external-reader']);
+  assert.equal(store.manifest.execution, null);
+});
+
+test('native model service commits after deployment and before publishing success', () => {
+  const identity = { ...task, step_name: 'model_service', owner_token: 'owner', step_attempt_token: 'attempt' };
+  const script = buildStartupScript({
+    dockerImage: 'test/image', gpuFlag: '', pipelineCommand: '', yamlPathInImage: '/model.yml',
+    nextMessage: '[]', topicName: 'topic', gkeCluster: 'cluster', gkeZone: 'zone',
+    runId: task.run_id, runStartedAtUtc: task.run_started_at_utc, pipelineVersion: 'v1',
+    projectName: 'test', stepName: identity.step_name, assetContext: identity,
+  });
+  const claim = script.indexOf('management_worker=$(management_transition claim)');
+  const deploy = script.indexOf('run_logged_command kubectl apply');
+  const commit = script.indexOf('management_transition commit "$management_worker"');
+  const success = script.indexOf('# ── Notify next step');
+  assert.ok(claim >= 0 && claim < deploy && deploy < commit && commit < success);
+  assert.match(script, /management_transition commit "\$management_worker"[^\n]*\|\|\s+management_transition commit/);
+});

@@ -61,6 +61,12 @@ export class GCSManifestStore {
       throw new ExecutionConflict('Invalid workspace manifest');
     }
     const e = manifest.execution;
+    const readers = manifest.reader_tokens === undefined ? [] : manifest.reader_tokens;
+    if (!Array.isArray(readers) || new Set(readers).size !== readers.length
+        || readers.some(token => typeof token !== 'string' || !token)
+        || (readers.length && (manifest.pending_operation || manifest.pending_step || occupied.has(e?.status)))) {
+      throw new ExecutionConflict('Invalid workspace readers');
+    }
     if (e && (!['running', 'waiting', 'finalizing', 'succeeded', 'failed'].includes(e.status)
         || typeof e.owner_token !== 'string' || !e.owner_token || !e.run_id
         || Number.isNaN(new Date(e.run_started_at).getTime())
@@ -147,6 +153,7 @@ export class CloudRunProtocol {
     if (Number.isNaN(started.getTime())) throw new ExecutionConflict('Invalid run start');
     const { manifest, generation } = await this.store.read();
     if (manifest.pipeline_version !== task.pipeline_version) throw new ExecutionConflict('Pipeline mismatch');
+    if (manifest.reader_tokens?.length) throw new ExecutionConflict('Workspace has active readers');
     let e = manifest.execution;
     if (!e || !occupied.has(e.status)) {
       if (previous || manifest.pending_operation || manifest.pending_step
@@ -187,6 +194,7 @@ export class CloudRunProtocol {
     e.current_step = task.step_name;
     e.step_attempt_token = crypto.randomUUID();
     e.worker_token = null;
+    e.native_commit_worker = null;
     const next = await this.store.write(manifest, generation);
     return identityOf(task, next.execution);
   }

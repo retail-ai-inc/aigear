@@ -112,9 +112,11 @@ class Execution(Contract):
     status: Literal["running", "waiting", "succeeded", "failed", "finalizing"]
     current_step: Optional[Text] = None
     step_attempt_token: Optional[Text] = None
+    expected_steps: List[Text] = Field(default_factory=list)
     committed_steps: List[Text] = Field(default_factory=list)
     # A dispatch can be redelivered, but only one process may claim its attempt.
     worker_token: Optional[Text] = None
+    native_commit_worker: Optional[Text] = None
     terminal_status: Optional[Literal["succeeded", "failed"]] = None
     previous_step_name: Optional[Text] = None
     previous_step_attempt_token: Optional[Text] = None
@@ -123,6 +125,7 @@ class Execution(Contract):
     def validate_attempt(self):
         if (self.current_step is None) != (self.step_attempt_token is None):
             raise ValueError("Current step and attempt token must be recorded together")
+        _unique(self.expected_steps, "expected execution steps")
         _unique(self.committed_steps, "committed execution steps")
         return self
 
@@ -175,6 +178,8 @@ class VerifiedObject(Contract):
 
 class PendingOperation(Contract):
     operation_id: Text
+    progress_revision: Counter = 0
+    executor_token: Optional[Identifier] = None
     kind: Literal["register", "seal", "retire", "restore", "publish", "rollback"]
     phase: Text
     source: FixedManifest
@@ -190,6 +195,7 @@ class PendingOperation(Contract):
     backup_manifest_generation: Optional[Generation] = None
     release_path: Optional[ReleasePath] = None
     extra_files: List[ArtifactPath] = Field(default_factory=list)
+    flatten_release_paths: bool = False  # Older pending publications keep their original target paths.
     predecessor_operation_id: Optional[Text] = None
     cleanup_targets: List[ObjectVersion] = Field(default_factory=list)
     error: Optional[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]] = None
@@ -268,10 +274,15 @@ class WorkspaceManifest(Manifest):
     latest_run_started_at: Optional[UTCTime] = None
     execution: Optional[Execution] = None
     pending_step: Optional[PendingStep] = None
+    reader_tokens: List[Identifier] = Field(default_factory=list)
     restored_from: Optional[RestoredFrom] = None
 
     @model_validator(mode="after")
     def validate_run_context(self):
+        _unique(self.reader_tokens, "workspace reader tokens")
+        if self.reader_tokens and (self.pending_operation or self.pending_step
+                                   or (self.execution and self.execution.status in {"running", "waiting", "finalizing"})):
+            raise ValueError("Workspace readers cannot overlap an active writer")
         for run, started in [(self.last_run_id, self.last_run_started_at), (self.latest_run_id, self.latest_run_started_at)]:
             if (run is None) != (started is None):
                 raise ValueError("Run ID and start time must be recorded together")
@@ -412,7 +423,7 @@ class SnapshotInfo(Contract):
 
 
 class RetirementItem(Contract):
-    run_id: Identifier
+    run_id: Optional[Identifier] = None
     uri: Text
     reason: Text
     operation_id: Optional[Text] = None
