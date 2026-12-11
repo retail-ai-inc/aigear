@@ -205,6 +205,8 @@ class Assets:
         from aigear.management.artifact_validity import valid_step
         ownership = self._ownership()
         workspace, generation = ownership.read()
+        if workspace.reader_tokens:
+            raise ExecutionConflict('Workspace has active readers', phase='transfer')
         if workspace.pending_operation:
             raise OperationIncomplete('Another workspace operation is pending', phase='transfer')
         if active_context(required=False) is None and workspace.execution and workspace.execution.status in {'running', 'waiting', 'finalizing'}:
@@ -348,6 +350,8 @@ class Assets:
             raise InvalidArtifact('Trash retention is disabled by the bucket configuration', phase='restore')
         ownership = self._ownership()
         workspace, generation = ownership.read()
+        if workspace.reader_tokens:
+            raise ExecutionConflict('Workspace has active readers', phase='restore')
         operation = workspace.pending_operation
         if operation:
             if (active_context(required=False) is None and workspace.execution
@@ -475,6 +479,8 @@ class Assets:
         ownership = self._ownership()
         manifest, generation = ownership.read()
         context = active_context(required=False)
+        if manifest.reader_tokens:
+            raise ExecutionConflict('Workspace has active readers', phase='register')
         if manifest.pending_operation:
             if manifest.pending_operation.kind != 'register':
                 raise OperationIncomplete('Another workspace operation is pending', phase='register')

@@ -273,10 +273,15 @@ class WorkspaceManifest(Manifest):
     latest_run_started_at: Optional[UTCTime] = None
     execution: Optional[Execution] = None
     pending_step: Optional[PendingStep] = None
+    reader_tokens: List[Identifier] = Field(default_factory=list)
     restored_from: Optional[RestoredFrom] = None
 
     @model_validator(mode="after")
     def validate_run_context(self):
+        _unique(self.reader_tokens, "workspace reader tokens")
+        if self.reader_tokens and (self.pending_operation or self.pending_step
+                                   or (self.execution and self.execution.status in {"running", "waiting", "finalizing"})):
+            raise ValueError("Workspace readers cannot overlap an active writer")
         for run, started in [(self.last_run_id, self.last_run_started_at), (self.latest_run_id, self.latest_run_started_at)]:
             if (run is None) != (started is None):
                 raise ValueError("Run ID and start time must be recorded together")

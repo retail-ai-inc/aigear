@@ -158,6 +158,8 @@ class ReleaseManager:
         return RunOwnership(self.source_bucket, self.assets.pipeline_version).read()
 
     def _idle(self, workspace):
+        if workspace.reader_tokens:
+            raise ExecutionConflict('Workspace has active readers', phase='acquire')
         if (active_context(required=False) is None and workspace.execution
                 and workspace.execution.status in {'running', 'waiting', 'finalizing'}):
             raise ExecutionConflict('Use the active workflow context for publication', phase='acquire')

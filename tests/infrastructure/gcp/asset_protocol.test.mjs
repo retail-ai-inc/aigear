@@ -327,3 +327,30 @@ test('stopped-worker reconciliation removes only owned versions, preserves manif
   assert.equal(store.manifest.pending_step, null);
   assert.equal(store.manifest.steps.prepare.status, 'failed');
 });
+
+test('cloud dispatch respects a Python workspace reader reservation', async () => {
+  const store = new Store(), calls = [];
+  store.manifest.reader_tokens = ['external-reader'];
+  const protocol = new CloudRunProtocol(store);
+  const create = async identity => calls.push(identity);
+  await assert.rejects(dispatchManagedTask(protocol, task, null, create), /active readers/);
+  assert.equal(store.manifest.execution, null);
+  assert.equal(calls.length, 0);
+  store.manifest.reader_tokens = [];
+  await dispatchManagedTask(protocol, task, null, create);
+  assert.equal(calls.length, 1);
+});
+
+test('cloud dispatch loses CAS if a reader registers after its manifest read', async () => {
+  const store = new Store();
+  const write = store.write.bind(store);
+  store.write = async (manifest, generation) => {
+    store.manifest.reader_tokens = ['external-reader'];
+    store.generation = '1';
+    return write(manifest, generation);
+  };
+  const create = async () => assert.fail('VM must not be created');
+  await assert.rejects(dispatchManagedTask(new CloudRunProtocol(store), task, null, create), /CAS/);
+  assert.deepEqual(store.manifest.reader_tokens, ['external-reader']);
+  assert.equal(store.manifest.execution, null);
+});

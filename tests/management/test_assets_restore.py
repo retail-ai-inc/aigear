@@ -227,3 +227,28 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
     assert manager.download(source_name).read_bytes() == b'original'
     with pytest.raises(ObjectNotFound):
         assets._bucket.get_metadata('running/v1/feature/' + current_name)
+
+def test_running_restore_and_external_download_exclude_each_other(project, monkeypatch):
+    _, _, model, assets, original, _ = project
+    bucket = model.bucket_client
+    read_bytes = bucket.read_bytes
+    copy_blob = assets._bucket.copy_blob
+
+    def check_restore_during_read(key, **kwargs):
+        if key == 'running/v1/training/model':
+            with pytest.raises(ExecutionConflict, match='active readers'):
+                assets.restore(original.run_id, target='running')
+        return read_bytes(key, **kwargs)
+
+    monkeypatch.setattr(bucket, 'read_bytes', check_restore_during_read)
+    assert model.download('model').read_bytes() == b'new-model'
+
+    def check_read_during_restore(*args, **kwargs):
+        with pytest.raises(ExecutionConflict, match='occupied by a writer'):
+            model.download('model')
+        return copy_blob(*args, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', check_read_during_restore)
+    assets.restore(original.run_id, target='running')
+    monkeypatch.setattr(bucket, 'read_bytes', read_bytes)
+    assert model.download('model').read_bytes() == b'original-model'

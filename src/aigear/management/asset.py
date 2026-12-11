@@ -38,8 +38,10 @@ class AssetManagement:
 
     def _source(self, file_name):
         context = self._context(required=False)
-        ownership = context.ownership if context else RunOwnership(self.bucket_client, self.pipeline_version)
-        manifest, _ = ownership.read()
+        if context is None:
+            manifest, _ = RunOwnership(self.bucket_client, self.pipeline_version).read()
+        else:
+            manifest, _ = context.current()
         if manifest.pending_operation:
             raise ExecutionConflict("Workspace operation prevents reading", phase="download")
         path = artifact_path(f"{self.data_type}/{file_name}")
@@ -64,6 +66,13 @@ class AssetManagement:
                 context.ownership._write(manifest, generation, "input")
 
     def download(self, file_name: str) -> Path:
+        if self._context(required=False) is not None:
+            return self._download(file_name)
+        ownership = RunOwnership(self.bucket_client, self.pipeline_version)
+        with ownership.external_read():
+            return self._download(file_name)
+
+    def _download(self, file_name: str) -> Path:
         output, source, context = self._source(file_name)
         roots = local_asset_roots(self.project_dir, self._cache_name, self.pipeline_version)
         target = resolve_under(roots.cache, f"{output.generation}/{output.path}")
@@ -73,7 +82,8 @@ class AssetManagement:
             if len(data) != output.size or crc32c(data) != output.crc32c:
                 raise IntegrityError("Downloaded artifact checksum differs", phase="download")
             atomic_file(target, data)
-        if self.bucket_client.get_metadata(source.observed_object.key).generation != output.generation:
+        confirmed, confirmed_source, _ = self._source(file_name)
+        if (confirmed, confirmed_source) != (output, source):
             raise InvalidArtifact("Artifact changed while reading", phase="download")
         self._record(context, source)
         return target
