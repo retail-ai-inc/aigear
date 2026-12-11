@@ -422,7 +422,7 @@ class SnapshotInfo(Contract):
 
 
 class RetirementItem(Contract):
-    run_id: Identifier
+    run_id: Optional[Identifier] = None
     uri: Text
     reason: Text
     operation_id: Optional[Text] = None

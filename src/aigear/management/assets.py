@@ -7,7 +7,7 @@ import logging
 from uuid import uuid4
 
 from aigear.common.asset_context import RunOwnership, active_context
-from aigear.common.schema.bucket_schema import ObjectNotFound
+from aigear.common.schema.bucket_schema import ObjectNotFound, VersionMismatch
 from aigear.db.bucket import LocalGCSMock, RealGCS
 from aigear.management.asset_errors import (AssetError, ExecutionConflict, InvalidArtifact, OperationIncomplete,
                                           SnapshotConflict, SnapshotNotFound)
@@ -192,11 +192,17 @@ class Assets:
             meta, snapshot = target or next(value for value in copies if value[0].name == operation.source.object.key)
             result.append((meta, snapshot, operation))
         if result:
-            workspace, _ = RunOwnership(self._bucket, self.pipeline_version).read()
+            try:
+                workspace, _ = RunOwnership(self._bucket, self.pipeline_version).read()
+            except ExecutionConflict as exc:
+                if not isinstance(exc.cause, (ObjectNotFound, VersionMismatch)):
+                    raise
+                # A generation race affects supplemental progress only.
+                return result
             current = workspace.pending_operation
             if current:
                 source = current.source.manifest
-                run_id = source.run_id if isinstance(source, SnapshotManifest) else source.execution.run_id
+                run_id = source.run_id if isinstance(source, SnapshotManifest) else None
                 result = [(meta, snapshot, current if snapshot.run_id == run_id else operation)
                           for meta, snapshot, operation in result]
         return result
@@ -278,16 +284,25 @@ class Assets:
         if self._local_store_absent():
             return result
         ownership = self._ownership()
-        workspace, _ = ownership.read()
+        try:
+            workspace, _ = ownership.read()
+        except ExecutionConflict as exc:
+            if not dry_run or not isinstance(exc.cause, (ObjectNotFound, VersionMismatch)):
+                raise
+            result.incomplete.append(RetirementItem(
+                uri=f'gs://{self.bucket_name}/{ownership.key}',
+                reason='workspace changed during retirement preview',
+            ))
+            return result
         operation = workspace.pending_operation
         if operation:
             if (not dry_run and active_context(required=False) is None and workspace.execution
                     and workspace.execution.status in {'running', 'waiting'}):
                 raise ExecutionConflict('An active workflow owns the pending operation', phase='retire')
             source = operation.source.manifest
-            run_id = source.run_id if isinstance(source, SnapshotManifest) else source.execution.run_id
+            run_id = source.run_id if isinstance(source, SnapshotManifest) else None
             blocked = RetirementItem(run_id=run_id, uri=f'gs://{self.bucket_name}/{operation.source.object.key}',
-                                     reason='pending operation', operation_id=operation.operation_id)
+                                     reason=f'pending {operation.kind} operation', operation_id=operation.operation_id)
             if dry_run:
                 result.incomplete.append(blocked)
             elif operation.kind == 'retire':

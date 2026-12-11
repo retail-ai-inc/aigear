@@ -296,3 +296,26 @@ def test_pending_registration_cannot_overwrite_newer_progress(project, monkeypat
     with pytest.raises(ExecutionConflict):
         assets._clear_operation(stale)
     assert assets._ownership().read()[0].pending_operation.progress_revision == current.progress_revision
+
+def test_list_and_get_survive_concurrent_workspace_generation_change(project, monkeypatch):
+    config, manager, assets = project
+    produce(config, manager)
+    snapshot = assets.register()
+    read_bytes = assets._bucket.read_bytes
+    ownership = RunOwnership(manager.bucket_client, 'v1')
+    races = []
+
+    def interleaved_read(key, **kwargs):
+        if key == ownership.key:
+            with ownership.external_read():
+                pass
+            races.append(key)
+        return read_bytes(key, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'read_bytes', interleaved_read)
+    assert assets.list() == [snapshot]
+    assert assets.get(snapshot.run_id) == snapshot
+    preview = assets.retire(1, dry_run=True)
+    assert not preview.planned
+    assert [item.reason for item in preview.incomplete] == ['workspace changed during retirement preview']
+    assert races == [ownership.key, ownership.key, ownership.key]
