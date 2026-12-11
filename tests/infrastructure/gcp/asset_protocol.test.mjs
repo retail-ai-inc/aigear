@@ -354,3 +354,19 @@ test('cloud dispatch loses CAS if a reader registers after its manifest read', a
   assert.deepEqual(store.manifest.reader_tokens, ['external-reader']);
   assert.equal(store.manifest.execution, null);
 });
+
+test('native model service commits after deployment and before publishing success', () => {
+  const identity = { ...task, step_name: 'model_service', owner_token: 'owner', step_attempt_token: 'attempt' };
+  const script = buildStartupScript({
+    dockerImage: 'test/image', gpuFlag: '', pipelineCommand: '', yamlPathInImage: '/model.yml',
+    nextMessage: '[]', topicName: 'topic', gkeCluster: 'cluster', gkeZone: 'zone',
+    runId: task.run_id, runStartedAtUtc: task.run_started_at_utc, pipelineVersion: 'v1',
+    projectName: 'test', stepName: identity.step_name, assetContext: identity,
+  });
+  const claim = script.indexOf('management_worker=$(management_transition claim)');
+  const deploy = script.indexOf('run_logged_command kubectl apply');
+  const commit = script.indexOf('management_transition commit "$management_worker"');
+  const success = script.indexOf('# ── Notify next step');
+  assert.ok(claim >= 0 && claim < deploy && deploy < commit && commit < success);
+  assert.match(script, /management_transition commit "\$management_worker"[^\n]*\|\|\s+management_transition commit/);
+});

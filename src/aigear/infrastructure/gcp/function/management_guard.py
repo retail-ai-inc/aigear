@@ -23,15 +23,27 @@ def guard(mode, identity, worker=None):
     def read(url):
         with urlopen(Request(url, headers=headers), timeout=30) as response:
             return json.load(response)
-    meta = read(resource)
-    manifest = read(resource + '?' + urlencode({'alt': 'media', 'generation': meta['generation'],
-                                               'ifGenerationMatch': meta['generation']}))
+    def load():
+        meta = read(resource)
+        generation = meta['generation']
+        manifest = read(resource + '?' + urlencode({'alt': 'media', 'generation': generation,
+                                                   'ifGenerationMatch': generation}))
+        return manifest, generation
+
+    def matches(execution):
+        return (
+            execution['run_id'], execution['owner_token'], execution['current_step'], execution['step_attempt_token']
+        ) == (identity['run_id'], identity['owner_token'], identity['step_name'], identity['step_attempt_token'])
+
+    def committed(execution, manifest):
+        return (bool(worker) and matches(execution) and execution.get('native_commit_worker') == worker
+                and identity['step_name'] in execution['committed_steps'] and not manifest.get('pending_step'))
+
+    manifest, generation = load()
     execution = manifest['execution']
-    if manifest['schema_version'] != 1 or manifest['pipeline_version'] != identity['pipeline_version'] or (
-        execution['run_id'], execution['owner_token'], execution['current_step'], execution['step_attempt_token']
-    ) != (identity['run_id'], identity['owner_token'], identity['step_name'], identity['step_attempt_token']):
+    if manifest['schema_version'] != 1 or manifest['pipeline_version'] != identity['pipeline_version'] or not matches(execution):
         raise RuntimeError('Deployment attempt no longer owns the workspace')
-    if manifest.get('pending_operation') or manifest['steps'].get(identity['step_name'], {}).get('outputs'):
+    if manifest.get('reader_tokens') or manifest.get('pending_operation') or manifest['steps'].get(identity['step_name'], {}).get('outputs'):
         raise RuntimeError('Deployment cannot reuse artifact output or pending work')
     if mode == 'claim':
         if execution['status'] != 'waiting' or execution.get('worker_token') or manifest.get('pending_step') or identity['step_name'] in execution['committed_steps']:
@@ -41,20 +53,33 @@ def guard(mode, identity, worker=None):
         manifest['pending_step'] = dict(run_id=identity['run_id'], step_name=identity['step_name'],
             step_attempt_token=identity['step_attempt_token'], inputs=[], outputs=[], writes=[], writes_started=False)
     elif mode == 'commit':
+        if committed(execution, manifest):
+            return worker
         pending = manifest.get('pending_step')
         if execution['status'] != 'running' or execution.get('worker_token') != worker or not pending or pending['outputs'] or pending['inputs'] or pending['writes_started']:
             raise RuntimeError('Deployment worker cannot commit this attempt')
         execution['committed_steps'].append(identity['step_name'])
-        execution.update(status='waiting', worker_token=None)
+        execution.update(status='waiting', worker_token=None, native_commit_worker=worker)
         manifest['pending_step'] = None
     else:
         raise ValueError('Unknown deployment transition')
     manifest['revision'] += 1
     manifest['updated_at'] = datetime.now(timezone.utc).isoformat()
     url = 'https://storage.googleapis.com/upload/storage/v1/b/' + bucket + '/o?' + urlencode({
-        'uploadType': 'media', 'name': key, 'ifGenerationMatch': meta['generation']})
-    with urlopen(Request(url, data=json.dumps(manifest).encode(), headers=headers, method='POST'), timeout=30):
-        pass
+        'uploadType': 'media', 'name': key, 'ifGenerationMatch': generation})
+    try:
+        with urlopen(Request(url, data=json.dumps(manifest).encode(), headers=headers, method='POST'), timeout=30):
+            pass
+    except OSError:
+        # A response can be lost after GCS commits. Confirm this exact attempt
+        # before allowing the startup script to continue to its next action.
+        current, _ = load()
+        actual = current['execution']
+        if mode == 'claim':
+            if not matches(actual) or actual.get('worker_token') != worker or actual['status'] != 'running':
+                raise
+        elif not committed(actual, current):
+            raise
     return worker
 
 

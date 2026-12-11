@@ -194,6 +194,7 @@ export class CloudRunProtocol {
     e.current_step = task.step_name;
     e.step_attempt_token = crypto.randomUUID();
     e.worker_token = null;
+    e.native_commit_worker = null;
     const next = await this.store.write(manifest, generation);
     return identityOf(task, next.execution);
   }

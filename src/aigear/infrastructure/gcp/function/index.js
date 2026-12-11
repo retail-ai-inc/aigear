@@ -392,7 +392,11 @@ AIGEAR_GUARD_PY
 }
 management_worker=$(management_transition claim) || exit 1
 ` : '';
-  const managementCommit = nativeManagement ? 'management_transition commit "$management_worker" >/dev/null || fatal_error management_commit_failed management_commit 1' : '';
+  const managementCommit = nativeManagement ? `
+management_transition commit "$management_worker" >/dev/null ||
+  management_transition commit "$management_worker" >/dev/null ||
+  fatal_error management_commit_failed management_commit 1
+` : '';
 
   // Shared handler: publish terminal error to Pub/Sub and delete this VM.
   const fatalErrorFn = `
