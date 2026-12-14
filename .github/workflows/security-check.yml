@@ -31,7 +31,7 @@ jobs:
         uses: zizmorcore/zizmor-action@bd12b495c90993a4301c73398142281a61499af3 # v0.9.0
         with:
           advanced-security: false
-          version: "1.33.1"
+          # The pinned action ships a hash-locked default version.
           min-severity: medium
 
   # =====================================
@@ -71,7 +71,24 @@ jobs:
       - name: Audit Python dependencies
         if: ${{ !cancelled() && steps.tools.outcome == 'success' }}
         run: |
-          pip-audit .
+          # Resolve self-referencing extras against this checkout, not PyPI's aigear.
+          python -m pip install --dry-run --ignore-installed --report "$RUNNER_TEMP/resolved.json" .
+          python - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+
+          temp = Path(os.environ["RUNNER_TEMP"])
+          packages = json.loads((temp / "resolved.json").read_bytes())["install"]
+          dependencies = [
+              f"{item['metadata']['name']}=={item['metadata']['version']}"
+              for item in packages if item["metadata"]["name"].lower() != "aigear"
+          ]
+          if not dependencies:
+              raise SystemExit("No runtime dependencies resolved")
+          (temp / "runtime.txt").write_text("\n".join(dependencies) + "\n")
+          PY
+          pip-audit --disable-pip --no-deps -r "$RUNNER_TEMP/runtime.txt"
 
   package-check:
     name: Package Check
