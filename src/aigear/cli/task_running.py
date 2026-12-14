@@ -1,4 +1,5 @@
 import argparse
+import json
 import sys
 import os
 import time
@@ -103,10 +104,99 @@ def get_argument() -> argparse.Namespace:
         "Omit to run all configured workflow steps in order.",
     )
 
+    workflow_parser.add_argument("--idempotency-key")
+    inspect_parser = subparsers.add_parser("inspect", help="Check once for scheduled recovery")
+    inspect_parser.add_argument("--version", required=True)
+    inspect_parser.add_argument("--apply", action="store_true")
+    inspect_parser.add_argument("--json", action="store_true")
+    for name in ("status", "history", "recover", "resume"):
+        command = subparsers.add_parser(name)
+        command.add_argument("--version", required=True)
+        command.add_argument("--json", action="store_true")
+        if name == "history":
+            command.add_argument("--limit", type=int, default=20)
+            command.add_argument("--before")
+        else:
+            command.add_argument("--run-id", required=name != "status")
+        if name in ("recover", "resume"):
+            mode = command.add_mutually_exclusive_group()
+            mode.add_argument("--apply", action="store_true")
+            mode.add_argument("--dry-run", action="store_true")
+            command.add_argument("--plan-id")
+
     grpc_parser = subparsers.add_parser("grpc", help="Run a gRPC model service")
     grpc_parser.add_argument("--version", default="", help="Version of the pipeline")
 
-    return parser.parse_args()
+    args = parser.parse_args()
+    if args.subcommand in ("recover", "resume") and args.apply != bool(args.plan_id):
+        parser.error("--apply and --plan-id must be supplied together")
+    return args
+
+
+def runtime_command(args):
+    from aigear.management.pipeline_runtime import PipelineRuntime, digest
+    from aigear.management.asset_errors import ExecutionConflict, OperationIncomplete
+    from aigear.common.schema.bucket_schema import ObjectNotFound
+
+    try:
+        runtime = PipelineRuntime(args.version)
+        if args.subcommand == "status":
+            result = runtime.status(args.run_id)
+        elif args.subcommand == "history":
+            result = runtime.history(args.limit, before=args.before)
+        elif args.subcommand == "inspect":
+            settings = PipelinesConfig.get_version_config(args.version).get("runtime", {})
+            if args.apply and settings.get("auto_recover") is not True:
+                raise OperationIncomplete("Automatic recovery disabled", phase="inspect")
+            result = runtime.inspect(apply=args.apply)
+        elif args.subcommand == "resume" and runtime.config.gcp.bucket.on:
+            result = runtime.resume(args.run_id, plan_id=args.plan_id)
+        elif args.subcommand == "recover":
+            result = runtime.recover(args.run_id, plan_id=args.plan_id)
+        else:
+            revision = os.environ.get("AIGEAR_RUNTIME_REVISION")
+            inputs = os.environ.get("AIGEAR_INPUT_VERSION")
+            if not revision or not inputs or os.environ.get("AIGEAR_OWNER_TOKEN") or os.environ.get("AIGEAR_STEP_ATTEMPT_TOKEN"):
+                raise OperationIncomplete("Fixed local revision and inputs required", phase="plan")
+            config = PipelinesConfig.get_version_config(args.version)
+            expected = [name for name, settings in config.items()
+                        if isinstance(settings, dict) and settings.get("pipeline_step")]
+            if args.subcommand == "resume":
+                state = runtime.status(args.run_id)
+                requested = state["requested_steps"]
+                scope = state["scope"]
+            else:
+                requested = [args.step] if args.step else expected
+                scope = "single" if args.step else "full"
+            if not requested or any(step not in expected for step in requested):
+                raise ExecutionConflict("Missing configured steps", phase="plan")
+            fingerprint = digest([args.version, config, revision, inputs, scope, requested, expected])
+
+            def execute(name):
+                LoadModule(config[name]["pipeline_step"]).load_module()(pipeline_version=args.version)
+
+            if args.subcommand == "resume":
+                result = runtime.resume(args.run_id, fingerprint=fingerprint, execute=execute, plan_id=args.plan_id)
+            else:
+                status = run_local_pipeline(args.version, runtime.config, requested, execute,
+                                            fingerprint=fingerprint, key=args.idempotency_key,
+                                            replayable_steps=[step for step in requested
+                                                              if config[step].get("runtime_replay") == "managed_pure"],
+                                            expected_steps=expected if args.step else None)
+                result = {"status": status}
+        print(json.dumps(result, ensure_ascii=False, indent=None if getattr(args, "json", False) else 2))
+        if args.subcommand == "workflow" and result["status"] != "succeeded":
+            raise SystemExit(1 if result["status"] == "failed" else 3)
+    except Exception as exc:
+        print(json.dumps({"error": type(exc).__name__, "phase": getattr(exc, "phase", None)}), file=sys.stderr)
+        if isinstance(exc, ExecutionConflict):
+            raise SystemExit(3)
+        if isinstance(exc, OperationIncomplete):
+            raise SystemExit(4)
+        if isinstance(exc, ObjectNotFound):
+            raise SystemExit(5)
+        raise SystemExit(1)
+
 
 
 def task_run() -> None:
@@ -115,7 +205,12 @@ def task_run() -> None:
         sys.path.insert(0, project_root)
 
     args = get_argument()
-    if args.subcommand == "workflow":
+    if args.subcommand in ("status", "history", "recover", "resume", "inspect") or (
+        args.subcommand == "workflow" and (getattr(args, "idempotency_key", None)
+                                           or os.environ.get("AIGEAR_RUNTIME_REVISION"))
+    ):
+        runtime_command(args)
+    elif args.subcommand == "workflow":
         if not run_workflow(args.version, args.step):
             raise SystemExit(1)
     elif args.subcommand == "grpc":
