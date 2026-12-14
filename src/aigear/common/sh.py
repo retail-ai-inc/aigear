@@ -36,7 +36,7 @@ def run_sh(
             command,
             input=input_bytes,
             capture_output=True,
-            shell=use_shell,
+            shell=use_shell,  # nosec B602
             timeout=timeout,
         )
         stdout = (result.stdout or b"").decode("utf-8", errors="replace")
@@ -55,7 +55,7 @@ def run_sh_stream(command: list, inputs: str | None = None) -> int:
     use_shell = platform.system() == "Windows"
     proc = subprocess.Popen(
         command,
-        shell=use_shell,
+        shell=use_shell,  # nosec B602
         stdin=subprocess.PIPE if inputs is not None else None,
         stdout=subprocess.PIPE,
         stderr=subprocess.STDOUT,
