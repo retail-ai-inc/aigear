@@ -3,7 +3,7 @@ import { readFileSync } from 'node:fs';
 import { google } from 'googleapis';
 import functions from '@google-cloud/functions-framework';
 import { Logging } from '@google-cloud/logging';
-import { CloudRunProtocol, GCSManifestStore, dispatchManagedTask, reconcileStoppedStep } from './asset_protocol.js';
+import { CloudRunProtocol, GCSManifestStore, dispatchManagedTask, reconcileStoppedStep, requestDigest } from './asset_protocol.js';
 import { sealSnapshots } from './snapshot_protocol.js';
 
 // ─── Config ───────────────────────────────────────────────────────────────────
@@ -929,7 +929,8 @@ async function createVMWithFallback(authClient, configFactory, vmName, logContex
       console.log(
         `VM creation ${waitResult.pending ? 'started' : 'completed'} in zone ${z}, name: ${zonedConfig.name}, operation: ${operation.name}`,
       );
-      return { zone: z, operationPending: Boolean(waitResult.pending), deduplicated: false };
+      return { zone: z, operationPending: Boolean(waitResult.pending), deduplicated: false,
+        operation: operation.name, instanceId: operation.targetId ? String(operation.targetId) : null };
 
     } catch (err) {
       if (isAlreadyExistsError(err)) {
@@ -998,7 +999,60 @@ export async function processManagedMessage(payload, auth, { seal, reconcileFail
       throw new Error('Mixed managed queue identities');
     }
   }
-  return dispatchManagedTask(protocol, task, identity, async (reserved, suffix) => {
+  // Run identity is assigned per delivery and is excluded from business equivalence.
+  const messages = tasks.map(({ run_id, run_started_at_utc, idempotency_key, ...message }) => message);
+  const dispatch = { ...task };
+  delete dispatch.idempotency_key;
+  delete dispatch.runtime_plan;
+  if (task.runtime_v2) {
+    dispatch.runtime_message = messages[0];
+    dispatch.runtime_project = CONFIG.projectId;
+    dispatch.runtime_zones = CONFIG.fallbackZones;
+    const steps = tasks.map(item => item.step_name);
+    if (new Set(steps).size !== steps.length || steps.some(step => !step)
+        || tasks.some(item => !item.runtime_v2)) throw new Error('Invalid runtime queue');
+    if (!identity) {
+      const fields = new Set(['disk_size_gb', 'docker_image', 'env', 'gke_cluster', 'gke_zone',
+        'gpu', 'gpu_count', 'gpu_type', 'model_class_path', 'pipeline_version', 'project_name',
+        'run_id', 'run_started_at_utc', 'spec', 'step_name', 'venv', 'vm_image', 'vm_name',
+        'train_bucket', 'runtime_v2', 'expected_steps', 'input_version']);
+      const queue = tasks.map(item => Object.fromEntries(Object.entries(item).filter(([key]) => fields.has(key))));
+      const pinned = queue.every(item => /@sha256:[0-9a-f]{64}$/.test(item.docker_image) && item.input_version);
+      if (tasks.some(item => Object.keys(item).some(key => !fields.has(key) && key !== 'idempotency_key'))) {
+        throw new Error('Unsupported runtime queue field');
+      }
+      const digest = requestDigest(messages);
+      const plan = dispatch.runtime_plan = { queue: pinned ? queue : [],
+        scope: steps.length === 1 ? 'single' : 'full', requested_steps: steps,
+        attempt_no: 0, digest, step_digests: messages.map(requestDigest) };
+      if (task.idempotency_key !== undefined) {
+        if (!pinned || typeof task.idempotency_key !== 'string' || !task.idempotency_key) {
+          throw new Error('Request requires fixed image, input version and key');
+        }
+        const store = protocol.store;
+        plan.request_ref = requestDigest(task.idempotency_key);
+        const path = `runtime/${task.pipeline_version}/requests/${plan.request_ref}.json`;
+        const record = await store.createRecord(path, { digest, run_id: task.run_id,
+          started_at: task.run_started_at_utc });
+        if (record.digest !== digest) throw new Error('Conflicting request digest');
+        const { manifest } = await store.read();
+        if (manifest.execution?.run_id === record.run_id) {
+          return { run_id: record.run_id, status: manifest.execution.status };
+        }
+        const summary = await store.summary(record.run_id);
+        if (summary) return summary;
+        for (const entry of [...tasks, ...queue, dispatch]) {
+          entry.run_id = record.run_id;
+          entry.run_started_at_utc = record.started_at;
+        }
+      }
+    }
+  }
+  return dispatchManagedTask(protocol, dispatch, identity, async (reserved, suffix) => {
+    delete reserved.runtime_plan;
+    delete reserved.runtime_message;
+    delete reserved.runtime_project;
+    delete reserved.runtime_zones;
     let insertStarted = false;
     try {
       if (createVM) {
@@ -1039,7 +1093,11 @@ functions.cloudEvent('cronjobProcessPubSub', async cloudEvent => {
   if (managed?.asset_context || (Array.isArray(managed) && managed.some(task => task.train_bucket))) {
     const auth = new google.auth.GoogleAuth({ scopes: ['https://www.googleapis.com/auth/cloud-platform'] });
     const client = await auth.getClient();
-    if (Array.isArray(managed)) managed = enrichIfNewRun(managed, cloudEvent);
+    if (Array.isArray(managed)) {
+      managed = enrichIfNewRun(managed, cloudEvent);
+      const key = cloudEvent.data.message.attributes?.idempotency_key;
+      if (key && managed[0]?.runtime_v2) managed[0].idempotency_key = key;
+    }
     const identity = managed.asset_context || managed[0];
     const store = new GCSManifestStore(google, client, identity.train_bucket, identity.pipeline_version);
     return processManagedMessage(managed, client, { store,

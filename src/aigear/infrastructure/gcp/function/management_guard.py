@@ -41,12 +41,14 @@ def guard(mode, identity, worker=None):
 
     manifest, generation = load()
     execution = manifest['execution']
-    if manifest['schema_version'] != 1 or manifest['pipeline_version'] != identity['pipeline_version'] or not matches(execution):
+    if (manifest['schema_version'] not in (1, 2)
+            or (manifest['schema_version'] == 2 and not manifest.get('runtime', {}).get('executor', {}).get('vm_name'))
+            or manifest['pipeline_version'] != identity['pipeline_version'] or not matches(execution)):
         raise RuntimeError('Deployment attempt no longer owns the workspace')
     if manifest.get('reader_tokens') or manifest.get('pending_operation') or manifest['steps'].get(identity['step_name'], {}).get('outputs'):
         raise RuntimeError('Deployment cannot reuse artifact output or pending work')
     if mode == 'claim':
-        if execution['status'] != 'waiting' or execution.get('worker_token') or manifest.get('pending_step') or identity['step_name'] in execution['committed_steps']:
+        if execution.get('terminal_status') or execution['status'] != 'waiting' or execution.get('worker_token') or manifest.get('pending_step') or identity['step_name'] in execution['committed_steps']:
             raise RuntimeError('Deployment attempt has already been claimed')
         worker = uuid4().hex
         execution.update(status='running', worker_token=worker)
