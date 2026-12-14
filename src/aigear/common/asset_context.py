@@ -108,7 +108,7 @@ class RunOwnership:
             raise ExecutionConflict("Reader is not confirmed stopped", phase="read-release")
         self._update_reader(token, acquire=False)
 
-    def acquire(self, run_id, started_at):
+    def acquire(self, run_id, started_at, *, plan=None, expected_steps=()):
         identifier(run_id)
         started_at = utc_datetime(started_at)
         manifest, generation = self.read()
@@ -122,10 +122,18 @@ class RunOwnership:
             raise ExecutionConflict("Run is older than the replay watermark", phase="acquire")
         if run_id == manifest.latest_run_id:
             raise ExecutionConflict("Run ID has already been used", phase="acquire")
+        if manifest.runtime:
+            from aigear.management.pipeline_runtime import archive
+            archive(self.bucket, manifest)
+            if not plan:
+                manifest.schema_version, manifest.runtime = 1, None
+        if plan:
+            manifest.schema_version = 2
+            manifest.runtime = plan
         manifest.latest_run_id = manifest.last_run_id = run_id
         manifest.latest_run_started_at = manifest.last_run_started_at = started_at
         manifest.execution = Execution(run_id=run_id, run_started_at=started_at,
-                                       owner_token=uuid4().hex, status="waiting")
+                                       owner_token=uuid4().hex, status="waiting", expected_steps=list(expected_steps))
         return self._write(manifest, generation, "acquire").execution
 
     def prepare_step(self, run_id, owner_token, step):
@@ -136,10 +144,14 @@ class RunOwnership:
         """
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token)
-        if execution.status != "waiting":
+        if execution.status != "waiting" or execution.terminal_status:
             raise ExecutionConflict("Run is not waiting for dispatch", phase="dispatch")
         if step in execution.committed_steps:
             return None
+        if manifest.runtime:
+            remaining = manifest.runtime.requested_steps[len(execution.committed_steps):]
+            if remaining[:1] != [step]:
+                raise ExecutionConflict("Step outside fixed plan", phase="dispatch")
         if execution.current_step is not None:
             if execution.current_step in execution.committed_steps:
                 execution.previous_step_name = execution.current_step
@@ -149,6 +161,8 @@ class RunOwnership:
                 raise ExecutionConflict("Another step is reserved", phase="dispatch")
             else:
                 return execution
+        if manifest.runtime:
+            manifest.runtime.attempt_no += 1
         execution.current_step, execution.step_attempt_token = step, uuid4().hex
         execution.worker_token = None
         return self._write(manifest, generation, "dispatch").execution
@@ -161,7 +175,7 @@ class RunOwnership:
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token, step, attempt)
         if (execution.status != "waiting" or execution.worker_token is not None
-                or step in execution.committed_steps):
+                or execution.terminal_status or step in execution.committed_steps):
             raise ExecutionConflict("Attempt has already been claimed", phase="claim")
         if expected_steps is not None:
             expected_steps = list(expected_steps)
@@ -194,6 +208,8 @@ class RunOwnership:
             return manifest
         if execution.terminal_status not in {None, outcome}:
             raise ExecutionConflict("Terminal outcome changed", phase="finalize")
+        if succeeded and manifest.runtime and execution.committed_steps != manifest.runtime.requested_steps:
+            raise ExecutionConflict("Incomplete execution plan", phase="finalize")
         if succeeded and (step not in execution.committed_steps or manifest.pending_step is not None):
             raise ExecutionConflict("Success requires a committed step", phase="finalize")
         if execution.status != "finalizing":
@@ -216,12 +232,19 @@ class RunOwnership:
         if manifest.pending_operation or manifest.pending_step:
             raise OperationIncomplete("Pending work must converge before release", phase="release")
         execution.status = outcome
-        return self._write(manifest, generation, "release")
+        released = self._write(manifest, generation, "release")
+        if released.runtime:
+            from aigear.management.pipeline_runtime import archive
+            archive(self.bucket, released)
+        return released
 
     def recover_stopped(self, run_id, owner_token, step, attempt, *, confirm_stopped):
         """Explicit recovery, never timeout takeover. Check outside the CAS write."""
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token, step, attempt)
+        if (manifest.runtime or execution.terminal_status or manifest.pending_operation or not step
+                or step in execution.committed_steps):
+            raise ExecutionConflict("Attempt cannot be reopened", phase="recovery")
         if execution.status not in {"running", "waiting"} or not confirm_stopped(execution):
             raise ExecutionConflict("Original execution is not confirmed stopped", phase="recovery")
         if manifest.pending_step and manifest.pending_step.writes_started:
@@ -230,7 +253,6 @@ class RunOwnership:
         execution.status = "waiting"
         # Rotate capability so all delayed messages from the stopped worker fail.
         execution.step_attempt_token, execution.worker_token = uuid4().hex, None
-        execution.terminal_status = None
         return self._write(manifest, generation, "recovery").execution
 
     @contextmanager

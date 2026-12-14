@@ -9,17 +9,19 @@ from uuid import uuid4
 
 from aigear.common.asset_context import RunOwnership
 from aigear.db.bucket import LocalGCSMock, RealGCS
+from aigear.db.local_bucket import LocalBucketReader
 from aigear.management.asset_errors import ExecutionConflict
 from aigear.management.asset_paths import local_asset_roots
 from aigear.management.managed_io import cleanup_previous_outputs, commit_step, fail_step
 
 
-def training_bucket(config, pipeline_version):
+def training_bucket(config, pipeline_version, *, readonly=False):
     settings = config.gcp.bucket
     name = settings.train_bucket.bucket_name
     if settings.on:
         return RealGCS(config.gcp.gcp_project_id, name)
-    return LocalGCSMock(config.gcp.gcp_project_id, local_asset_roots(Path.cwd(), name, pipeline_version).bucket)
+    backend = LocalBucketReader if readonly else LocalGCSMock
+    return backend(config.gcp.gcp_project_id, local_asset_roots(Path.cwd(), name, pipeline_version).bucket)
 
 
 def seal_run(bucket, manifest):
@@ -80,23 +82,34 @@ def _execute_step(ownership, run_id, owner, step, attempt, expected_steps):
             raise
 
 
-def run_local_pipeline(pipeline_version, config, steps, execute):
+def run_local_pipeline(pipeline_version, config, steps, execute, *, fingerprint=None, key=None,
+                       expected_steps=None, replayable_steps=()):
     """Run the configured steps under a single workspace owner."""
+    from aigear.management.pipeline_runtime import acquire_local
+
     bucket = training_bucket(config, pipeline_version)
     try:
         ownership = RunOwnership(bucket, pipeline_version)
-        run = ownership.acquire(uuid4().hex, datetime.now(timezone.utc))
-        for step in steps:
-            attempt = ownership.prepare_step(run.run_id, run.owner_token, step)
-            succeeded = False
-            try:
-                with _execute_step(ownership, run.run_id, run.owner_token, step,
-                                   attempt.step_attempt_token, steps):
-                    execute(step)
-                succeeded = True
-            finally:
-                if (not succeeded or step == steps[-1]) and ownership.read()[0].pending_step is None:
-                    ownership.finalize(run.run_id, run.owner_token, step, attempt.step_attempt_token,
-                                       succeeded=succeeded, seal=lambda manifest: seal_run(bucket, manifest))
+        scope = "single" if expected_steps is not None else "full"
+        run = acquire_local(ownership, steps, expected_steps or steps, scope, fingerprint, key, replayable_steps)
+        if isinstance(run, str):
+            return run
+        execute_remaining(ownership, run, steps, execute)
+        return "succeeded"
     finally:
         bucket.close()
+
+
+def execute_remaining(ownership, run, steps, execute):
+    for step in steps[len(run.committed_steps):]:
+        attempt = ownership.prepare_step(run.run_id, run.owner_token, step)
+        succeeded = False
+        try:
+            with _execute_step(ownership, run.run_id, run.owner_token, step,
+                               attempt.step_attempt_token, run.expected_steps):
+                execute(step)
+            succeeded = True
+        finally:
+            if (not succeeded or step == steps[-1]) and ownership.read()[0].pending_step is None:
+                ownership.finalize(run.run_id, run.owner_token, step, attempt.step_attempt_token,
+                                   succeeded=succeeded, seal=lambda manifest: seal_run(ownership.bucket, manifest))
