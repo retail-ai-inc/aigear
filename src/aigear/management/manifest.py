@@ -11,7 +11,7 @@ from typing import Annotated, Dict, List, Literal, Optional, Union
 
 from pydantic import (
     AfterValidator, BaseModel, BeforeValidator, ConfigDict, Field,
-    StringConstraints, ValidationError, field_validator, model_validator,
+    StringConstraints, ValidationError, model_serializer, field_validator, model_validator,
 )
 
 from aigear.management import asset_paths as paths
@@ -265,7 +265,58 @@ class Manifest(Contract):
         return self.model_dump_json()
 
 
+class ProcessIdentity(Contract):
+    host: Text
+    boot: float
+    pid: PositiveInt
+    created: float
+
+
+class CloudExecutor(Contract):
+    project: Text
+    zones: List[Text] = Field(min_length=1)
+    vm_name: Text
+    phase: Literal["reserved", "submitted", "created"]
+    zone: Optional[Text] = None
+    operation: Optional[Text] = None
+    instance_id: Optional[Text] = None
+
+
+class RuntimePlan(Contract):
+    scope: Literal["full", "single"]
+    requested_steps: List[Text] = Field(min_length=1)
+    digest: Text
+    executor: Union[ProcessIdentity, CloudExecutor]
+    recovery_executor: Optional[ProcessIdentity] = None
+    queue: List[dict] = Field(default_factory=list)
+    step_digests: List[Text] = Field(default_factory=list)
+    replayable_steps: List[Text] = Field(default_factory=list)
+    auto_attempts: Counter = 0
+    auto_started_at: Optional[UTCTime] = None
+    attempt_no: Counter = 0
+    request_ref: Optional[Identifier] = None
+    operation_id: Optional[Identifier] = None
+    action: Optional[Literal["recover", "resume"]] = None
+
+
 class WorkspaceManifest(Manifest):
+    schema_version: Literal[1, 2] = 1
+    runtime: Optional[RuntimePlan] = None
+
+    @field_validator("schema_version", mode="before")
+    @classmethod
+    def known_version(cls, value):
+        if type(value) is not int or value not in (1, 2):
+            raise ValueError("Unsupported workspace schema")
+        return value
+
+    @model_serializer(mode="wrap")
+    def serialize_workspace(self, handler):
+        data = handler(self)
+        if self.schema_version == 1:
+            data.pop("runtime", None)
+        return data
+
     manifest_type: Literal["workspace"] = "workspace"
     last_run_id: Optional[Identifier] = None
     last_run_started_at: Optional[UTCTime] = None
@@ -279,6 +330,31 @@ class WorkspaceManifest(Manifest):
 
     @model_validator(mode="after")
     def validate_run_context(self):
+        if (self.schema_version == 2) != (self.runtime is not None):
+            raise ValueError("Workspace version and runtime plan disagree")
+        if self.runtime:
+            plan = self.runtime
+            _unique(plan.requested_steps, "requested steps")
+            if not set(plan.replayable_steps).issubset(plan.requested_steps):
+                raise ValueError("Replay requires a requested step")
+            if not self.execution or self.execution.committed_steps != plan.requested_steps[:len(self.execution.committed_steps)]:
+                raise ValueError("Invalid execution prefix")
+            if (plan.scope == "full" and isinstance(plan.executor, ProcessIdentity)
+                    and self.execution.expected_steps != plan.requested_steps):
+                raise ValueError("Full plan must match expected steps")
+            run = self.execution
+            if run.status == "running" and self.pending_step is None:
+                raise ValueError("Running attempt has no pending step")
+            if run.status == "finalizing" and run.terminal_status is None:
+                raise ValueError("Finalization requires a fixed outcome")
+            if run.status in {"succeeded", "failed"} and run.status != run.terminal_status:
+                raise ValueError("Terminal outcome changed")
+            if run.terminal_status == "succeeded" and run.committed_steps != plan.requested_steps:
+                raise ValueError("Success requires all requested steps")
+            if plan.queue and [item.get("step_name") for item in plan.queue] != plan.requested_steps:
+                raise ValueError("Dispatch queue changed")
+            if plan.scope == "single" and len(plan.requested_steps) != 1:
+                raise ValueError("Single step required")
         _unique(self.reader_tokens, "workspace reader tokens")
         if self.reader_tokens and (self.pending_operation or self.pending_step
                                    or (self.execution and self.execution.status in {"running", "waiting", "finalizing"})):
