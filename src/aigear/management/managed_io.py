@@ -74,8 +74,7 @@ def finish_write(context, intent, meta):
     context.ownership._write(manifest, generation, "write-complete")
 
 
-def reconcile_writes(context, manifest):
-    bucket = context.ownership.bucket
+def reconcile_writes(bucket, manifest):
     prefix = workspace_prefix(manifest.pipeline_version)
     for intent in list(manifest.pending_step.writes):
         try:
@@ -117,7 +116,7 @@ def commit_step(context):
     manifest, generation = context.current()
     if manifest.pending_operation is not None:
         raise OperationIncomplete("A workspace operation must finish before step commit", phase="commit")
-    reconcile_writes(context, manifest)
+    reconcile_writes(context.ownership.bucket, manifest)
     pending = manifest.pending_step
     for source in pending.inputs:
         if isinstance(source, ManagedInput):
@@ -148,15 +147,23 @@ def commit_step(context):
 
 def fail_step(context):
     current, generation = context.current()
-    reconcile_writes(context, current)
+    reconcile_writes(context.ownership.bucket, current)
     context.ownership._write(current, generation, "cleanup-preparing")
+
     def cleanup(manifest):
-        for output in manifest.pending_step.outputs:
-            _delete(context.ownership.bucket, f"{workspace_prefix(manifest.pipeline_version)}/{output.path}", output.generation)
-        invalidate_downstream(manifest, context.step)
-        previous = manifest.steps.get(context.step)
-        if previous:
-            previous.status = "failed"
-        else:
-            manifest.steps[context.step] = StepRecord(status="failed")
+        cleanup_failed_step(context.ownership.bucket, manifest)
+
     return context.fail(cleanup)
+
+
+def cleanup_failed_step(bucket, manifest):
+    step = manifest.pending_step.step_name
+    prefix = workspace_prefix(manifest.pipeline_version)
+    for output in manifest.pending_step.outputs:
+        _delete(bucket, f"{prefix}/{output.path}", output.generation)
+    invalidate_downstream(manifest, step)
+    previous = manifest.steps.get(step)
+    if previous:
+        previous.status = "failed"
+    else:
+        manifest.steps[step] = StepRecord(status="failed")

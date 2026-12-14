@@ -56,7 +56,8 @@ def _transactions(*clients):
                 connection.execute("BEGIN IMMEDIATE")
                 transaction = _Transaction(connection, unique[key])
                 transactions[key] = transaction
-                unique[key]._recover(transaction)
+                if not unique[key].readonly:
+                    unique[key]._recover(transaction)
             yield transactions
             # Commit the changed destination before releasing the read-only
             # source lock. Otherwise a source writer could enter between them.
@@ -91,6 +92,8 @@ def _transactions(*clients):
 
 
 class LocalGCSMock(BucketABC):
+    readonly = False
+
     def __init__(self, project_id, bucket_name):
         super().__init__(project_id, bucket_name or "gcs_mock")
         self.bucket_path = Path(bucket_name or "gcs_mock")
@@ -104,6 +107,8 @@ class LocalGCSMock(BucketABC):
         if self._state.resolve() != self._state:
             raise InvalidAssetPath("Local control store must not be a directory link")
         self._database = resolve_under(self._state, "metadata.sqlite3")
+        if self.readonly:
+            return
         with storage_call("connect"):
             self.bucket_path.mkdir(parents=True, exist_ok=True)
             self._state.mkdir(parents=True, exist_ok=True)
@@ -124,7 +129,10 @@ class LocalGCSMock(BucketABC):
                 pass  # Recover readable files before returning a reopened store.
 
     def _connect(self):
-        connection = sqlite3.connect(self._database, timeout=30)
+        if self.readonly:
+            connection = sqlite3.connect(self._database.as_uri() + "?mode=ro", uri=True, timeout=30)
+        else:
+            connection = sqlite3.connect(self._database, timeout=30)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA synchronous=FULL")
         return connection
@@ -193,12 +201,18 @@ class LocalGCSMock(BucketABC):
 
     def get_metadata(self, name):
         name = self._key(name)
+        if self.readonly and not self._database.exists():
+            if self._root.exists() and any(self._root.iterdir()):
+                raise IntegrityError("Local metadata unavailable", phase="metadata")
+            raise ObjectNotFound("Empty workspace", phase="metadata")
         with storage_call("metadata"), _transactions(self) as transactions:
             return self._metadata(self._row(transactions[str(self._database)], name))
 
     def list_metadata(self, prefix=""):
         if prefix:
             self._key(prefix)
+        if self.readonly and not self._database.exists():
+            return []
         with storage_call("list"), _transactions(self) as transactions:
             rows = transactions[str(self._database)].execute("SELECT * FROM objects ORDER BY name")
             return [self._metadata(row) for row in rows if row["name"].startswith(prefix)]
@@ -321,3 +335,9 @@ class LocalGCSMock(BucketABC):
             transaction.execute("UPDATE bucket SET metageneration=?, lifecycle=? WHERE id=1",
                                 (next_version, encoded))
             return BucketLifecycle(str(next_version), json.loads(encoded))
+
+
+class LocalBucketReader(LocalGCSMock):
+    """Open existing metadata without initialization or journal replay."""
+
+    readonly = True
