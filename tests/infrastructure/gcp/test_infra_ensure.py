@@ -45,12 +45,12 @@ def test_ensure_service_account_creates_when_not_exists():
     infra.service_accounts.add_iam_policy_binding.assert_called_once()
 
 
-def test_ensure_service_account_skips_create_when_exists():
+def test_ensure_service_account_skips_create_but_binds_iam_when_exists():
     infra = _make_infra()
     infra.service_accounts.describe.return_value = True
     infra._ensure_service_account()
     infra.service_accounts.create.assert_not_called()
-    infra.service_accounts.add_iam_policy_binding.assert_not_called()
+    infra.service_accounts.add_iam_policy_binding.assert_called_once_with()
 
 
 # ── _ensure_model_bucket ──────────────────────────────────────────────────────
