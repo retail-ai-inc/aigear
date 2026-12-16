@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 
 from aigear.common import run_sh
@@ -355,6 +357,15 @@ def _build_messages(
             step_name=resolved_step_name,
         )
         message["train_bucket"] = aigear_config.gcp.bucket.train_bucket.bucket_name
+        runtime = pipeline_config.get("runtime", {})
+        if runtime.get("enabled"):
+            message["runtime_v2"] = True
+            if runtime.get("input_version"):
+                message["input_version"] = runtime["input_version"]
+            if runtime.get("images", {}).get(step_name):
+                message["docker_image"] = runtime["images"][step_name]
+            message["expected_steps"] = [name for name, spec in pipeline_config.items()
+                                         if isinstance(spec, dict) and spec.get("pipeline_step")]
         messages.append(message)
     return messages
 

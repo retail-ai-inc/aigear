@@ -59,13 +59,21 @@ async function validateMembers(store, manifest, prefix, workspace = false) {
 async function persist(store, operation) {
   const { manifest, generation } = await store.read();
   if (manifest.pending_operation?.operation_id !== operation.operation_id) throw new ExecutionConflict('Registration owner changed');
-  manifest.pending_operation = structuredClone(operation);
+  const revision = operation.progress_revision ?? 0;
+  if ((manifest.pending_operation.progress_revision ?? 0) !== revision) {
+    throw new ExecutionConflict('Registration progress changed');
+  }
+  manifest.pending_operation = { ...structuredClone(operation), progress_revision: revision + 1 };
   await store.write(manifest, generation);
+  operation.progress_revision = revision + 1;
 }
 async function clear(store, operation) {
   const { manifest, generation } = await store.read();
   if (!manifest.pending_operation) return;
-  if (manifest.pending_operation.operation_id !== operation.operation_id) throw new ExecutionConflict('Registration owner changed');
+  if (manifest.pending_operation.operation_id !== operation.operation_id
+      || (manifest.pending_operation.progress_revision ?? 0) !== (operation.progress_revision ?? 0)) {
+    throw new ExecutionConflict('Registration owner changed');
+  }
   manifest.pending_operation = null;
   await store.write(manifest, generation);
 }
@@ -106,6 +114,14 @@ async function abortRegistration(store, operation) {
 }
 
 export async function completeRegistration(store, operation) {
+  const source = operation.source.manifest;
+  const execution = source.execution;
+  if (execution?.status !== 'succeeded' || source.last_run_id !== execution.run_id || source.pending_step
+      || !execution.expected_steps?.length
+      || !execution.expected_steps.every(step => execution.committed_steps.includes(step))) {
+    await abortRegistration(store, operation);
+    throw new ExecutionConflict('Fixed registration source is not a complete successful run');
+  }
   if (operation.phase === 'cleaning') {
     await abortRegistration(store, operation);
     throw new ExecutionConflict('Registration was aborted after a source conflict');

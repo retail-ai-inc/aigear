@@ -36,8 +36,25 @@ pip install -U aigear
 
 ### 1. Initialize a project
 
+Install [uv](https://docs.astral.sh/uv/) on your PATH (the images use 0.13.6).
+Without `--dev`, initialization runs `uv lock --project uv_env` whenever
+the lock is missing. A stable CLI pins its own version. With a local or
+prerelease CLI, uv resolves a published Aigear release and records it in
+`uv_env/uv.lock`. For release 0.2.1 the generated training command specifies
+each step explicitly. If locking fails, the CLI exits with status 1 and
+preserves the files for a retry.
+
+Only `--dev` skips automatic locking. It takes no path. New development
+projects include an unpinned `"aigear"` dependency and commented examples
+under `[tool.uv.sources]`. Existing manifests and locks are preserved.
+
+In developer mode, choose local source, a wheel or a compatible PyPI release in
+`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
+the project root. See [the three source options](docs/dependency-management.md#choose-an-aigear-source).
+
 ```bash
 aigear-init --name my_ml_service --pipeline_versions v1,v2
+cd my_ml_service
 ```
 
 This creates the following project structure:
@@ -63,11 +80,14 @@ my_ml_service/
 ├── Dockerfile.pl               # Pipeline container
 ├── Dockerfile.pl.dockerignore
 ├── docker-compose-pl.yml
-├── requirements_pl.txt
 ├── Dockerfile.ms               # Model service container
 ├── Dockerfile.ms.dockerignore
 ├── docker-compose-ms.yml
-├── requirements_ms.txt
+├── uv_env/
+│   ├── pyproject.toml          # Shared packages
+│   ├── pl/pyproject.toml       # Training
+│   ├── ms/pyproject.toml       # Serving
+│   └── uv.lock
 ├── env.sample.json
 └── README.md
 ```
@@ -100,11 +120,21 @@ Auto-generates a Pydantic model from your `env.json`. This gives you full type h
 
 ### 5. Implement your pipeline
 
-Fill in the generated scaffold with your own code:
+Implement each stage under `src/pipelines/v1/` (e.g., `fetch_data/`, `preprocessing/`, `training/`, `model_service/`).
+The generated sample includes both versions. Both Compose files select `v1`,
+the first version. Adjust the import paths in `env.json` if you use different
+entry points. For local workflow storage set `aigear.gcp.bucket.on` to `false`.
 
-- **Pipeline steps** — implement each stage under `src/pipelines/v1/` (e.g., `fetch_data/`, `preprocessing/`, `training/`, `model_service/`).
-- **Dockerfiles** — edit `Dockerfile.pl` (training pipeline) and `Dockerfile.ms` (model service) to install your dependencies. The generated files include working templates you can build on.
-- **Dependencies** — add your Python packages to `requirements_pl.txt` and/or `requirements_ms.txt`.
+Add packages to the shared workspace or a single member. For example:
+
+```bash
+uv add --project uv_env numpy scikit-learn --no-sync
+uv add --project uv_env --package aigear-pl optuna --no-sync
+uv lock --project uv_env --check
+```
+
+Commit the TOML changes and lock together. See [Dependency management](docs/dependency-management.md)
+for serving packages, custom environments and local wheels.
 
 ### 6. Build Docker images
 

@@ -10,12 +10,13 @@ For a quick reference of all configuration parameters, see the [Configuration Gu
 
 Before starting, make sure the following tools are installed and authenticated:
 
-- **Python 3.9+** with `pip install -U aigear`
+- **uv** on PATH (recommended version 0.13.6)
+- **Python 3.12+** with `pip install -U aigear`
 - **[Docker Desktop](https://www.docker.com/products/docker-desktop/)** — with **Kubernetes enabled** (Settings → Kubernetes → Enable Kubernetes)
 - **[gcloud CLI](https://cloud.google.com/sdk/docs/install)** — authenticated via `gcloud auth login`
 - **[kubectl](https://kubernetes.io/docs/tasks/tools/)** — for Kubernetes deployments
 
-> **No GCP account?** You can still follow Steps 1–7 locally by setting `gcs_switch = False` in `src/pipelines/common/constant.py`. GCS, Cloud Scheduler, and GKE steps require a GCP project.
+> **No GCP account?** You can still follow Steps 1–7 locally by skipping cloud provisioning, setting `aigear.gcp.bucket.on` to `false` in `env.json` and setting `gcs_switch = False` in `src/pipelines/common/constant.py`. GCS, Cloud Scheduler, and GKE steps require a GCP project.
 
 ---
 
@@ -43,7 +44,23 @@ Each step runs as an isolated Python function, containerized in Docker, and opti
 
 ## 1. Project Structure
 
-The demo project lives in `example/aigear_sklearn_pipeline/`. Its directory layout mirrors what `aigear-init` generates:
+Start in the Aigear checkout. Create a fresh project in a temporary directory
+and copy only the demo source and sample configuration. Keep the generated
+Dockerfiles and workspace. The commands below use a POSIX shell and normal
+initialization. If you add `--dev`, [configure the package source and lock
+the workspace](dependency-management.md) before the first `uv add`.
+
+```bash
+demo_dir="$(mktemp -d)/aigear_sklearn_pipeline"
+aigear-init --name "$demo_dir" --pipeline_versions logistic_regression
+cp -R example/aigear_sklearn_pipeline/src/. "$demo_dir/src/"
+cp example/aigear_sklearn_pipeline/env.sample.json "$demo_dir/"
+cd "$demo_dir"
+uv add --project uv_env "numpy==2.4.2" "scikit-learn==1.8.0" --no-sync
+uv lock --project uv_env --check
+```
+
+The resulting project has the following layout after schema generation:
 
 ```text
 aigear_sklearn_pipeline/
@@ -66,8 +83,11 @@ aigear_sklearn_pipeline/
 │               └── grpc_deployment_production.yaml
 ├── Dockerfile.pl                # Pipeline container (fetch_data → preprocessing → training)
 ├── Dockerfile.ms                # Model service container (gRPC inference server)
-├── requirements_pl.txt          # Pipeline dependencies: aigear, numpy, scikit-learn
-├── requirements_ms.txt          # Model service dependencies
+├── uv_env/
+│   ├── pyproject.toml           # Aigear, NumPy and scikit-learn
+│   ├── pl/pyproject.toml        # Training dependencies
+│   ├── ms/pyproject.toml        # Serving dependencies
+│   └── uv.lock
 └── env.sample.json              # Configuration template — copy to env.json
 ```
 
@@ -80,7 +100,6 @@ aigear_sklearn_pipeline/
 Copy the sample configuration and fill in your GCP details:
 
 ```bash
-cd example/aigear_sklearn_pipeline
 cp env.sample.json env.json
 ```
 
@@ -459,43 +478,18 @@ class ModelService:
 
 ## 6. Docker Images(Artifact Registry)
 
-The demo uses two separate Dockerfiles with [uv](https://github.com/astral-sh/uv) for fast dependency installation:
+Both generated Dockerfiles copy the entire workspace before application code.
+They use the same Python 3.12 and uv images pinned by digest, then run
+`uv sync --locked --no-dev` for their respective members.
 
-**`Dockerfile.pl`** (pipeline — fetch_data, preprocessing, training):
-```dockerfile
-FROM python:3.12-slim-bookworm
-COPY --from=ghcr.io/astral-sh/uv:0.11.6 /uv /uvx /bin/
+| File | Workspace member | Environment | Configuration |
+| --- | --- | --- | --- |
+| `Dockerfile.pl` | `aigear-pl` | `/opt/venv/pl` | `venv_pl` |
+| `Dockerfile.ms` | `aigear-ms` | `/opt/venv/ms` | `model_service.venv_ms` |
 
-# Fixed by aigear/common/constant.py (VENV_BASE_DIR). Do NOT change.
-ENV VENV_BASE=/opt/venv \
-    UV_LINK_MODE=copy
-
-# venv name must match venv_pl in env.json. Add one block per pipeline.
-ENV VENV_PL=${VENV_BASE}/pl
-
-WORKDIR /pl
-
-COPY requirements_pl.txt ./
-
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv venv ${VENV_PL} --python 3.12.7 \
- && uv pip install --python ${VENV_PL} -r requirements_pl.txt
-
-COPY . .
-
-ENV PORT=50051 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
-```
-
-**`requirements_pl.txt`**:
-```
-aigear==0.1.0
-numpy==2.4.2
-scikit_learn==1.8.0
-```
-
-**`Dockerfile.ms`** (model service — gRPC server) follows the same pattern using `requirements_ms.txt`, with `VENV_MS=${VENV_BASE}/ms` matching `venv_ms` in `env.json`.
+Commit the lock with the three TOML files. After a shared dependency changes,
+rebuild both images and verify that the service can read the training artifacts.
+See [Dependency management](dependency-management.md) for updates and troubleshooting.
 
 Build both images:
 
@@ -504,7 +498,7 @@ Build both images:
 aigear-image --create --all
 ```
 
-> **Local build:** Make sure `gcs_switch = False` in `src/pipelines/common/constant.py`. When running locally, files are stored under `asset/` instead of GCS.
+> **Local build:** Set `aigear.gcp.bucket.on` to `false` in `env.json` for the local workflow. Make sure `gcs_switch = False` in `src/pipelines/common/constant.py`. When running locally, files are stored under `asset/` instead of GCS.
 
 ---
 
@@ -512,7 +506,7 @@ aigear-image --create --all
 
 Run docker compose to test the pipeline and model service in a containerized environment.
 
-By default, `docker-compose-pl.yml` builds a fresh image from `Dockerfile.pl` on every run. If you already built the image in Step 6, you can reuse it by commenting out the `build:` block and uncommenting the `image:` line in `docker-compose-pl.yml`:
+By default, `docker-compose-pl.yml` uses the local Compose build of `Dockerfile.pl`. If you already built the image in Step 6, you can reuse it by commenting out the `build:` block and uncommenting the `image:` line in `docker-compose-pl.yml`:
 
 ```yaml
 services:
@@ -527,12 +521,10 @@ Use the exact pipeline image path printed by Step 6, derived from `env.json` (`g
 
 ```bash
 # Run the training pipeline (fetch_data → preprocessing → training)
-docker compose -f docker-compose-pl.yml up -d
-# Follow the logs to watch progress
-docker compose -f docker-compose-pl.yml logs -f
+docker compose -f docker-compose-pl.yml run --build --rm pipeline_training
 
 # Run the gRPC model service
-docker compose -f docker-compose-ms.yml up -d
+docker compose -f docker-compose-ms.yml up --build -d
 ```
 
 The gRPC server is now reachable at `localhost:50051`. Send a prediction request using any gRPC client with a payload like:
@@ -672,8 +664,10 @@ The queue runs in the specified order. A failed step stops execution and cancels
 
 ## 12. End-to-End Command Reference
 
+Run these commands in the project created in Step 1.
+
 ```bash
-cd example/aigear_sklearn_pipeline
+uv lock --project uv_env --check
 
 # ── Step 2: Configure env.json ────────────────────────────────────────────────
 cp env.sample.json env.json
@@ -694,12 +688,12 @@ aigear-image --create --all
 
 # ── Step 7: Run pipeline and model service locally (Docker Compose) ───────────
 # Option A (default): build fresh image from Dockerfile on every run
-docker compose -f docker-compose-pl.yml up -d
-docker compose -f docker-compose-ms.yml up -d
+docker compose -f docker-compose-pl.yml run --build --rm pipeline_training
+docker compose -f docker-compose-ms.yml up --build -d
 
 # Option B: reuse the image built in Step 6
 # → In docker-compose-pl.yml, comment out build: and uncomment image:
-# docker compose -f docker-compose-pl.yml up -d
+# docker compose -f docker-compose-pl.yml run --rm pipeline_training
 
 # Tear down
 docker compose -f docker-compose-pl.yml down

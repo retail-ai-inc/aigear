@@ -257,3 +257,133 @@ def test_cyclic_and_missing_lineage_cannot_be_consumed(project):
             observed_object=ObjectVersion(key='running/v1/feature/x', generation=producer.outputs[0].generation))]
         with pytest.raises(InvalidArtifact):
             valid_step(manifest, 'producer', m['feature'].bucket_client, 'running/v1')
+
+@pytest.mark.parametrize('fail_read', [False, True])
+def test_external_download_holds_workspace_until_return_or_error(project, monkeypatch, fail_read):
+    config, managers = project
+    feature = managers['feature']
+    with workflow_step('v1', 'features', config):
+        put(feature, 'x')
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+    read_bytes = feature.bucket_client.read_bytes
+    observed = []
+
+    def read_with_writer(key, **kwargs):
+        if key == 'running/v1/feature/x':
+            observed.append(ownership.read()[0].reader_tokens)
+            with pytest.raises(ExecutionConflict, match='active readers'):
+                with workflow_step('v1', 'features', config):
+                    pytest.fail('same-version writer entered')
+            with workflow_step('v2', 'independent', config):
+                pass
+            if fail_read:
+                raise OSError('read failed')
+        return read_bytes(key, **kwargs)
+
+    monkeypatch.setattr(feature.bucket_client, 'read_bytes', read_with_writer)
+    if fail_read:
+        with pytest.raises(OSError, match='read failed'):
+            feature.download('x')
+    else:
+        assert feature.download('x').read_bytes() == b'data'
+    assert len(observed) == 1 and len(observed[0]) == 1
+    assert ownership.read()[0].reader_tokens == []
+    with workflow_step('v1', 'features', config):
+        put(feature, 'x', b'next')
+
+
+def test_reader_reservations_are_shared_and_recover_only_confirmed_reader(project):
+    config, managers = project
+    feature = managers['feature']
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+    second = RunOwnership(feature.bucket_client, 'v1')
+    with ownership.external_read():
+        first, = ownership.read()[0].reader_tokens
+        with second.external_read():
+            _, other = ownership.read()[0].reader_tokens
+            with pytest.raises(ExecutionConflict, match='not confirmed stopped'):
+                ownership.recover_stopped_reader(other, confirm_stopped=lambda: False)
+            assert ownership.read()[0].reader_tokens == [first, other]
+        assert ownership.read()[0].reader_tokens == [first]
+        with pytest.raises(ExecutionConflict, match='active readers'):
+            ownership.acquire('writer', datetime.now(timezone.utc))
+
+    abandoned = uuid4().hex
+    ownership._update_reader(abandoned, acquire=True)
+    ownership.recover_stopped_reader(abandoned, confirm_stopped=lambda: True)
+    assert ownership.read()[0].reader_tokens == []
+
+
+def test_same_run_reads_committed_upstream_while_external_read_is_blocked(project):
+    config, managers = project
+    feature, model = managers['feature'], managers['training']
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+    run = ownership.acquire('cloud-shared-read', datetime.now(timezone.utc))
+    from aigear.management.managed_io import commit_step
+
+    first = ownership.prepare_step(run.run_id, run.owner_token, 'features')
+    with ownership.claim(run.run_id, run.owner_token, 'features', first.step_attempt_token) as context:
+        put(feature, 'x')
+        commit_step(context)
+    with pytest.raises(ExecutionConflict, match='occupied by a writer'):
+        feature.download('x')
+    second = ownership.prepare_step(run.run_id, run.owner_token, 'training')
+    with ownership.claim(run.run_id, run.owner_token, 'training', second.step_attempt_token) as context:
+        assert feature.download('x').read_bytes() == b'data'
+        assert ownership.read()[0].reader_tokens == []
+        put(model, 'model')
+        commit_step(context)
+
+def test_reader_cannot_enter_when_writer_wins_manifest_cas(project, monkeypatch):
+    _, managers = project
+    feature = managers['feature']
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+    write_json = feature.bucket_client.write_json
+    winner = None
+
+    def write_with_race(key, value, **kwargs):
+        nonlocal winner
+        if value.get('reader_tokens') and winner is None:
+            winner = ownership.acquire('writer', datetime.now(timezone.utc))
+        return write_json(key, value, **kwargs)
+
+    monkeypatch.setattr(feature.bucket_client, 'write_json', write_with_race)
+    with pytest.raises(ExecutionConflict, match='occupied by a writer'):
+        with ownership.external_read():
+            pytest.fail('reader entered after losing CAS')
+    manifest, _ = ownership.read()
+    assert manifest.execution.run_id == winner.run_id
+    assert manifest.reader_tokens == []
+
+@pytest.mark.parametrize('first_step_succeeds', [True, False])
+def test_step_upload_never_reuses_another_attempt_staging(project, first_step_succeeds):
+    from aigear import Assets
+
+    config, managers = project
+    feature = managers['feature']
+    ownership = RunOwnership(feature.bucket_client, 'v1')
+
+    def stage_old_output():
+        with workflow_step('v1', 'features', config):
+            staged = feature.get_local_path('x')
+            staged.write_bytes(b'old')
+            if not first_step_succeeds:
+                raise RuntimeError('stopped before upload')
+            feature.upload('x')
+
+    if first_step_succeeds:
+        stage_old_output()
+    else:
+        with pytest.raises(RuntimeError, match='stopped before upload'):
+            stage_old_output()
+
+    with pytest.raises(FileNotFoundError):
+        with workflow_step('v1', 'features', config):
+            feature.upload('x')
+
+    assert ownership.read()[0].execution.status == 'failed'
+    with pytest.raises(InvalidArtifact, match='complete successful'):
+        Assets('v1', project_id='project', bucket_name='train', bucket_on=False).register()
+    with workflow_step('v1', 'features', config):
+        put(feature, 'x', b'new')
+    assert feature.download('x').read_bytes() == b'new'

@@ -21,13 +21,34 @@ All CLI entry points are installed as standalone commands by `pip install aigear
 Initialize a project directory with templates for pipeline and model service containers.
 
 ```
-aigear-init [--name NAME] [--pipeline_versions VERSIONS]
+aigear-init [--name NAME] [--pipeline_versions VERSIONS] [--dev]
 ```
 
 | Argument | Default | Description |
 |---|---|---|
 | `--name` | `template_project` | Project name (used as the directory name) |
+| `--dev` | off | Defer package selection and locking. See [the three source options](dependency-management.md#choose-an-aigear-source). |
 | `--pipeline_versions` | `pipeline_version_1` | Comma-separated pipeline version names, e.g. `v1,v2` |
+
+Without `--dev`, initialization runs `uv lock --project uv_env` whenever
+the lock is missing. A stable CLI pins its own version. With a local or
+prerelease CLI, uv resolves a published Aigear release and records it in
+`uv_env/uv.lock`. For release 0.2.1 the generated training command specifies
+each step explicitly. If locking fails, the CLI exits with status 1 and
+preserves the files for a retry.
+
+Only `--dev` skips automatic locking. It takes no path. New development
+projects include an unpinned `"aigear"` dependency and commented examples
+under `[tool.uv.sources]`. Existing manifests and locks are preserved.
+
+In developer mode, choose local source, a wheel or a compatible PyPI release in
+`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
+the project root.
+
+The sample configuration contains one entry per requested version. Both Compose
+commands default to the first. Names accept ASCII letters, digits, underscores
+and hyphens with no leading hyphen. When adding directories to an existing
+project, edit the existing configuration yourself.
 
 > **Git pre-commit hook**: `aigear-init` installs a pre-commit hook in the new project's `.git/hooks/` directory. It blocks commits when `env.json` exists but no ciphertext is present under `kms/`, or when any ciphertext is older than `env.json`. It does not inspect staged files. The generated `.gitignore` excludes `env.json`; do not force-add plaintext configuration.
 
@@ -165,6 +186,12 @@ aigear-scheduler --resume --version logistic_regression
 ---
 
 ### `aigear-image`
+
+When building a generated Dockerfile, Aigear checks for all three Workspace
+TOML files and `uv_env/uv.lock` in the build context. It validates member
+declarations, the shared dependency and its workspace source, the selected
+package and Python constraints against the pinned base image. The container runs
+`uv sync --locked` to reject stale locks. See [Dependency management](dependency-management.md).
 
 Manage the full lifecycle of Docker images for the pipeline (`Dockerfile.pl`) and model service (`Dockerfile.ms`): build, delete, or re-tag locally and optionally sync to Artifact Registry.
 

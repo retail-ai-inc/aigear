@@ -22,8 +22,9 @@ def test_local_asset_roundtrip_and_blob_layout(tmp_path, monkeypatch):
     path = manager.get_local_path("model.bin")
     assert path == tmp_path / "asset/v1/training/model.bin"
     assert manager.get_bucket_blob("model.bin") == "running/v1/training/model.bin"
-    path.write_bytes(b"model contents")
     with local_step('produce'):
+        path = manager.get_local_path("model.bin")
+        path.write_bytes(b"model contents")
         manager.upload("model.bin")
     assert manager.bucket_client.bucket_path == tmp_path / "asset/buckets/local-bucket"
     assert (manager.bucket_client.bucket_path / "running/v1/training/model.bin").read_bytes() == b"model contents"

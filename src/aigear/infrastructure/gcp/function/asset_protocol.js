@@ -16,7 +16,23 @@ function safeId(value) {
   return value;
 }
 
+export function requestDigest(value) {
+  const canonical = JSON.stringify(value, (_, item) => {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) return item;
+    return Object.fromEntries(Object.keys(item).sort().map(key => [key, item[key]]));
+  });
+  return crypto.createHash('sha256').update(canonical).digest('hex');
+}
+
+function cloudPlan(manifest) {
+  if (manifest.runtime && !manifest.runtime.executor?.vm_name) {
+    throw new ExecutionConflict('Local runtime owns this workspace');
+  }
+  return manifest.runtime;
+}
+
 function owned(manifest, identity) {
+  cloudPlan(manifest);
   const e = manifest.execution;
   if (!e || e.run_id !== identity.run_id || e.owner_token !== identity.owner_token
       || e.current_step !== identity.step_name || e.step_attempt_token !== identity.step_attempt_token) {
@@ -54,13 +70,21 @@ export class GCSManifestStore {
     const { data } = await this.storage.objects.get({ bucket: this.bucket, object: this.key,
       alt: 'media', generation: String(meta.generation), ifGenerationMatch: String(meta.generation) });
     const manifest = typeof data === 'string' ? JSON.parse(data) : data;
-    if (manifest.schema_version !== 1 || manifest.manifest_type !== 'workspace'
+    if (![1, 2].includes(manifest.schema_version)
+        || (manifest.schema_version === 2) !== Boolean(manifest.runtime)
+        || manifest.manifest_type !== 'workspace'
         || manifest.pipeline_version !== this.version || !Number.isSafeInteger(manifest.revision)
         || manifest.revision < 0 || !manifest.steps || Array.isArray(manifest.steps)
         || !Array.isArray(manifest.execution?.committed_steps ?? [])) {
       throw new ExecutionConflict('Invalid workspace manifest');
     }
     const e = manifest.execution;
+    const readers = manifest.reader_tokens === undefined ? [] : manifest.reader_tokens;
+    if (!Array.isArray(readers) || new Set(readers).size !== readers.length
+        || readers.some(token => typeof token !== 'string' || !token)
+        || (readers.length && (manifest.pending_operation || manifest.pending_step || occupied.has(e?.status)))) {
+      throw new ExecutionConflict('Invalid workspace readers');
+    }
     if (e && (!['running', 'waiting', 'finalizing', 'succeeded', 'failed'].includes(e.status)
         || typeof e.owner_token !== 'string' || !e.owner_token || !e.run_id
         || Number.isNaN(new Date(e.run_started_at).getTime())
@@ -72,7 +96,46 @@ export class GCSManifestStore {
     return { manifest, generation: String(meta.generation) };
   }
 
+  async createRecord(name, value) {
+    const objects = this.storage.objects;
+    try {
+      await objects.insert({ bucket: this.bucket, name, ifGenerationMatch: '0',
+        requestBody: { contentType: 'application/json' },
+        media: { mimeType: 'application/json', body: JSON.stringify(value) } });
+      return value;
+    } catch (error) {
+      if ((error.response?.status ?? error.code) !== 412) throw error;
+      const { data } = await objects.get({ bucket: this.bucket, object: name, alt: 'media' });
+      return typeof data === 'string' ? JSON.parse(data) : data;
+    }
+  }
+
+  async summary(runId) {
+    const object = `runtime/${this.version}/runs/${safeId(runId)}/summary.json`;
+    try {
+      const { data } = await this.storage.objects.get({ bucket: this.bucket, object, alt: 'media' });
+      return typeof data === 'string' ? JSON.parse(data) : data;
+    } catch (error) {
+      if ((error.response?.status ?? error.code) !== 404) throw error;
+      return null;
+    }
+  }
+
+  async archive(manifest) {
+    const plan = cloudPlan(manifest);
+    if (!plan) return;
+    const e = manifest.execution;
+    const record = { run_id: e.run_id, status: e.status, started_at: e.run_started_at,
+      scope: plan.scope, requested_steps: plan.requested_steps, committed_steps: e.committed_steps,
+      current_step: e.current_step, attempt_no: plan.attempt_no };
+    const stored = await this.createRecord(`runtime/${this.version}/runs/${safeId(e.run_id)}/summary.json`, record);
+    if (Object.keys(record).some(key => JSON.stringify(record[key]) !== JSON.stringify(stored[key]))) {
+      throw new ExecutionConflict('Conflicting run summary');
+    }
+  }
+
   async write(manifest, generation) {
+    cloudPlan(manifest);
     const next = clone(manifest);
     next.revision += 1;
     next.updated_at = new Date().toISOString();
@@ -146,19 +209,40 @@ export class CloudRunProtocol {
     const started = new Date(task.run_started_at_utc);
     if (Number.isNaN(started.getTime())) throw new ExecutionConflict('Invalid run start');
     const { manifest, generation } = await this.store.read();
+    cloudPlan(manifest);
     if (manifest.pipeline_version !== task.pipeline_version) throw new ExecutionConflict('Pipeline mismatch');
+    if (manifest.reader_tokens?.length) throw new ExecutionConflict('Workspace has active readers');
     let e = manifest.execution;
+    if (manifest.runtime && occupied.has(e?.status)) {
+      const plan = manifest.runtime;
+      if (!task.runtime_v2 || (task.runtime_plan && task.runtime_plan.digest !== plan.digest)) {
+        throw new ExecutionConflict('Runtime queue changed');
+      }
+      const index = plan.requested_steps.indexOf(task.step_name);
+      if (index < 0 || requestDigest(task.runtime_message) !== plan.step_digests[index]) {
+        throw new ExecutionConflict('Runtime step changed');
+      }
+    }
     if (!e || !occupied.has(e.status)) {
       if (previous || manifest.pending_operation || manifest.pending_step
           || task.run_id === manifest.latest_run_id
           || (manifest.latest_run_started_at && started <= new Date(manifest.latest_run_started_at))) {
         throw new ExecutionConflict('Run rejected by replay watermark or pending work');
       }
+      if (manifest.runtime) {
+        await this.store.archive(manifest);
+        if (!task.runtime_plan) throw new ExecutionConflict('Runtime-enabled scheduler required');
+      }
+      if (task.runtime_plan) {
+        manifest.schema_version = 2;
+        manifest.runtime = clone(task.runtime_plan);
+      }
       manifest.latest_run_id = manifest.last_run_id = task.run_id;
       manifest.latest_run_started_at = manifest.last_run_started_at = started.toISOString();
       e = manifest.execution = { run_id: task.run_id, run_started_at: started.toISOString(),
         owner_token: crypto.randomUUID(), status: 'waiting', current_step: null,
         step_attempt_token: null, committed_steps: [], worker_token: null, terminal_status: null };
+      if (manifest.runtime) e.expected_steps = task.expected_steps || [];
     } else {
       if (e.run_id !== task.run_id || new Date(e.run_started_at).getTime() !== started.getTime()) {
         throw new ExecutionConflict('Workspace is occupied by another run');
@@ -177,7 +261,7 @@ export class CloudRunProtocol {
       } else if (e.current_step !== task.step_name) {
         throw new ExecutionConflict('Continuation requires previous attempt identity');
       }
-      if (e.status === 'running' || e.worker_token || e.terminal_status === 'failed') return null;
+      if (e.status === 'running' || e.worker_token || e.terminal_status) return null;
       if (e.status !== 'waiting') throw new ExecutionConflict('Run is finalizing');
       if (e.current_step === task.step_name) return identityOf(task, e);
     }
@@ -186,7 +270,19 @@ export class CloudRunProtocol {
     e.previous_step_attempt_token = previous?.step_attempt_token ?? null;
     e.current_step = task.step_name;
     e.step_attempt_token = crypto.randomUUID();
+    if (manifest.runtime) {
+      const plan = manifest.runtime;
+      if (plan.requested_steps[e.committed_steps.length] !== task.step_name) {
+        throw new ExecutionConflict('Unexpected successor');
+      }
+      plan.recovery_executor = null;
+      plan.attempt_no += 1;
+      const suffix = crypto.createHash('sha256').update(e.step_attempt_token).digest('hex').slice(0, 12);
+      plan.executor = { project: task.runtime_project, zones: task.runtime_zones,
+        vm_name: `${task.vm_name}-${suffix}`, phase: 'reserved' };
+    }
     e.worker_token = null;
+    e.native_commit_worker = null;
     const next = await this.store.write(manifest, generation);
     return identityOf(task, next.execution);
   }
@@ -197,7 +293,12 @@ export class CloudRunProtocol {
     const outcome = succeeded ? 'succeeded' : 'failed';
     if (['succeeded', 'failed'].includes(e.status)) {
       if (e.status !== outcome) throw new ExecutionConflict('Terminal outcome changed');
+      if (manifest.runtime) await this.store.archive(manifest);
       return manifest;
+    }
+    if (succeeded && manifest.runtime
+        && JSON.stringify(e.committed_steps) !== JSON.stringify(manifest.runtime.requested_steps)) {
+      throw new ExecutionConflict('Incomplete execution plan');
     }
     if (e.terminal_status && e.terminal_status !== outcome) throw new ExecutionConflict('Terminal outcome changed');
     if (succeeded && (!e.committed_steps.includes(identity.step_name) || manifest.pending_step)) {
@@ -222,7 +323,9 @@ export class CloudRunProtocol {
     if (e.status !== 'finalizing' || e.terminal_status !== outcome) throw new ExecutionConflict('Finalization changed');
     if (manifest.pending_operation || manifest.pending_step) throw new OperationIncomplete('Pending work prevents release');
     e.status = outcome;
-    return this.store.write(manifest, generation);
+    const released = await this.store.write(manifest, generation);
+    if (released.runtime) await this.store.archive(released);
+    return released;
   }
 }
 
@@ -234,6 +337,19 @@ export async function dispatchManagedTask(protocol, task, previous, createVM) {
   // Recheck immediately before VM creation; worker claim provides the final CAS fence.
   const { manifest } = await protocol.store.read();
   const e = owned(manifest, identity);
-  if (e.status !== 'waiting') return null;
-  return createVM({ ...task, ...identity }, vmSuffix);
+  if (e.status !== 'waiting' || e.terminal_status) return null;
+  const receipt = await createVM({ ...task, ...identity }, vmSuffix);
+  if (manifest.runtime && receipt?.zone && receipt.operation && receipt.instanceId) {
+    // A VM can claim before insert returns. Keep the receipt off the worker CAS path.
+    const attempt = crypto.createHash('sha256').update(identity.step_attempt_token).digest('hex');
+    const path = `runtime/${task.pipeline_version}/runs/${identity.run_id}/dispatch/${attempt}.json`;
+    const record = { ...manifest.runtime.executor, zone: receipt.zone,
+      phase: receipt.operationPending ? 'submitted' : 'created',
+      operation: receipt.operation, instance_id: receipt.instanceId };
+    const stored = await protocol.store.createRecord(path, record);
+    if (stored.instance_id !== record.instance_id || stored.operation !== record.operation) {
+      throw new ExecutionConflict('Conflicting dispatch receipt');
+    }
+  }
+  return receipt;
 }

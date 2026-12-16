@@ -239,3 +239,17 @@ def test_independent_processes_only_one_worker_claims(ownership, tmp_path):
             if process.is_alive():
                 process.terminate()
                 process.join()
+
+
+def test_failure_intent_cannot_be_reopened(ownership):
+    run = reserve(ownership)
+    identity = run.run_id, run.owner_token, run.current_step, run.step_attempt_token
+    with ownership.claim(*identity) as context:
+        context.fail()
+    generation = ownership.read()[1]
+    with pytest.raises(ExecutionConflict):
+        ownership.recover_stopped(*identity, confirm_stopped=lambda _: True)
+    with pytest.raises(ExecutionConflict):
+        ownership.prepare_step(*identity[:3])
+    assert ownership.read()[1] == generation
+    assert ownership.finalize(*identity, succeeded=False, seal=lambda _: None).execution.status == "failed"

@@ -327,3 +327,95 @@ test('stopped-worker reconciliation removes only owned versions, preserves manif
   assert.equal(store.manifest.pending_step, null);
   assert.equal(store.manifest.steps.prepare.status, 'failed');
 });
+
+test('cloud dispatch respects a Python workspace reader reservation', async () => {
+  const store = new Store(), calls = [];
+  store.manifest.reader_tokens = ['external-reader'];
+  const protocol = new CloudRunProtocol(store);
+  const create = async identity => calls.push(identity);
+  await assert.rejects(dispatchManagedTask(protocol, task, null, create), /active readers/);
+  assert.equal(store.manifest.execution, null);
+  assert.equal(calls.length, 0);
+  store.manifest.reader_tokens = [];
+  await dispatchManagedTask(protocol, task, null, create);
+  assert.equal(calls.length, 1);
+});
+
+test('cloud dispatch loses CAS if a reader registers after its manifest read', async () => {
+  const store = new Store();
+  const write = store.write.bind(store);
+  store.write = async (manifest, generation) => {
+    store.manifest.reader_tokens = ['external-reader'];
+    store.generation = '1';
+    return write(manifest, generation);
+  };
+  const create = async () => assert.fail('VM must not be created');
+  await assert.rejects(dispatchManagedTask(new CloudRunProtocol(store), task, null, create), /CAS/);
+  assert.deepEqual(store.manifest.reader_tokens, ['external-reader']);
+  assert.equal(store.manifest.execution, null);
+});
+
+test('native model service commits after deployment and before publishing success', () => {
+  const identity = { ...task, step_name: 'model_service', owner_token: 'owner', step_attempt_token: 'attempt' };
+  const script = buildStartupScript({
+    dockerImage: 'test/image', gpuFlag: '', pipelineCommand: '', yamlPathInImage: '/model.yml',
+    nextMessage: '[]', topicName: 'topic', gkeCluster: 'cluster', gkeZone: 'zone',
+    runId: task.run_id, runStartedAtUtc: task.run_started_at_utc, pipelineVersion: 'v1',
+    projectName: 'test', stepName: identity.step_name, assetContext: identity,
+  });
+  const claim = script.indexOf('management_worker=$(management_transition claim)');
+  const deploy = script.indexOf('run_logged_command kubectl apply');
+  const commit = script.indexOf('management_transition commit "$management_worker"');
+  const success = script.indexOf('# ── Notify next step');
+  assert.ok(claim >= 0 && claim < deploy && deploy < commit && commit < success);
+  assert.match(script, /management_transition commit "\$management_worker"[^\n]*\|\|\s+management_transition commit/);
+});
+
+test('v2 keeps receipts outside worker CAS and archives only complete runs', async () => {
+  const store = new Store(), created = [], records = new Map();
+  store.version = 'v1';
+  store.archive = GCSManifestStore.prototype.archive;
+  store.createRecord = async (key, data) => {
+    if (!records.has(key)) records.set(key, data);
+    return records.get(key);
+  };
+  const options = { store, seal: async () => {}, createVM: async item => {
+    created.push(item);
+    return { zone: 'zone-a', operation: 'op', instanceId: '123' };
+  } };
+  const first = { ...task, runtime_v2: true, input_version: 'batch', expected_steps: ['prepare', 'train'],
+    docker_image: 'test/image@sha256:' + 'a'.repeat(64) };
+  const next = { ...first, step_name: 'train' };
+  await processManagedMessage([first, next], {}, options);
+  assert.equal(store.manifest.schema_version, 2);
+  assert.equal(store.manifest.runtime.queue.length, 2);
+  assert.equal(records.size, 1);
+  store.commit();
+  const done = { done: true, asset_context: created[0], next_tasks: [] };
+  await assert.rejects(processManagedMessage(done, {}, options), ExecutionConflict);
+  await processManagedMessage({ ...done, next_tasks: [next] }, {}, options);
+  store.commit();
+  await processManagedMessage({ ...done, asset_context: created[1] }, {}, options);
+  const summary = records.get('runtime/v1/runs/run-a/summary.json');
+  assert.equal(summary.status, 'succeeded');
+  assert.equal(summary.attempt_no, 2);
+  assert.ok(!JSON.stringify(summary).includes(store.manifest.execution.owner_token));
+});
+
+test('same business key across deliveries binds one run and rejects input drift', async () => {
+  const store = new Store(), records = new Map(), calls = [];
+  store.createRecord = async (key, data) => {
+    if (!records.has(key)) records.set(key, data);
+    return records.get(key);
+  };
+  store.summary = async () => null;
+  const options = { store, seal: async () => {}, createVM: async item => calls.push(item) };
+  const first = { ...task, runtime_v2: true, input_version: 'batch', idempotency_key: 'daily',
+    docker_image: 'test/image@sha256:' + 'a'.repeat(64) };
+  await processManagedMessage([first], {}, options);
+  const again = { ...first, run_id: 'new-delivery', run_started_at_utc: '2026-12-01T00:00:00Z' };
+  const result = await processManagedMessage([again], {}, options);
+  assert.equal(result.run_id, task.run_id);
+  assert.equal(calls.length, 1);
+  await assert.rejects(processManagedMessage([{ ...again, input_version: 'other' }], {}, options));
+});

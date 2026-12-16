@@ -34,7 +34,7 @@ class Consumer:
 
     def reload(self):
         bundle = read_release(self.bucket, 'v1')
-        candidate = (json.loads(bundle.files['model.json']), json.loads(bundle.files['feature/scaler.json']))
+        candidate = (json.loads(bundle.files['model.json']), json.loads(bundle.files['scaler.json']))
         self.current = candidate
 
 
@@ -77,7 +77,7 @@ def test_failed_reload_preserves_old_group_and_new_consumer_unready(project, mon
     bucket = assets._release_bucket
     consumer = Consumer(bucket); consumer.reload(); old = consumer.current
     if failure == 'missing':
-        meta = bucket.get_metadata('v1/feature/scaler.json')
+        meta = bucket.get_metadata('v1/scaler.json')
         bucket.delete(meta.name, if_generation_match=meta.generation)
     elif failure == 'checksum':
         original = bucket.read_bytes
@@ -103,7 +103,7 @@ def test_decoder_failure_does_not_replace_old_memory_group(project):
 def test_missing_members_have_bounded_attempts_and_all_reads_are_versioned(project, monkeypatch):
     assets, publish = project
     bucket = assets._release_bucket
-    meta = bucket.get_metadata('v1/feature/scaler.json'); bucket.delete(meta.name, if_generation_match=meta.generation)
+    meta = bucket.get_metadata('v1/scaler.json'); bucket.delete(meta.name, if_generation_match=meta.generation)
     original = bucket.read_bytes
     reads = []
     def tracked(key, *, generation=None):
@@ -112,7 +112,7 @@ def test_missing_members_have_bounded_attempts_and_all_reads_are_versioned(proje
         return original(key, generation=generation)
     monkeypatch.setattr(bucket, 'read_bytes', tracked)
     with pytest.raises(OperationIncomplete): read_release(bucket, 'v1', max_attempts=2)
-    assert reads.count('v1/feature/scaler.json') == 2
+    assert reads.count('v1/scaler.json') == 2
 
 
 def test_unknown_schema_rejected_without_fallback(project):

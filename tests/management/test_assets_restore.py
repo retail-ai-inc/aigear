@@ -227,3 +227,47 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
     assert manager.download(source_name).read_bytes() == b'original'
     with pytest.raises(ObjectNotFound):
         assets._bucket.get_metadata('running/v1/feature/' + current_name)
+
+def test_pending_publish_after_running_restore_keeps_asset_queries_working(project, monkeypatch):
+    config, feature, model, _, original, newer = project
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False,
+                    release_bucket_name='release')
+    assets.restore(original.run_id, target='running')
+    with pytest.raises(SnapshotNotFound):
+        assets.register()
+
+    def interrupted(*args, **kwargs):
+        raise OSError('copy interrupted')
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', interrupted)
+    with pytest.raises(OperationIncomplete) as failure:
+        assets.publish()
+    assert [entry.run_id for entry in assets.list()] == [newer.run_id]
+    blocked, = assets.retire(1, dry_run=True).incomplete
+    assert blocked.run_id is None
+    assert blocked.operation_id == failure.value.operation_id
+
+def test_running_restore_and_external_download_exclude_each_other(project, monkeypatch):
+    _, _, model, assets, original, _ = project
+    bucket = model.bucket_client
+    read_bytes = bucket.read_bytes
+    copy_blob = assets._bucket.copy_blob
+
+    def check_restore_during_read(key, **kwargs):
+        if key == 'running/v1/training/model':
+            with pytest.raises(ExecutionConflict, match='active readers'):
+                assets.restore(original.run_id, target='running')
+        return read_bytes(key, **kwargs)
+
+    monkeypatch.setattr(bucket, 'read_bytes', check_restore_during_read)
+    assert model.download('model').read_bytes() == b'new-model'
+
+    def check_read_during_restore(*args, **kwargs):
+        with pytest.raises(ExecutionConflict, match='occupied by a writer'):
+            model.download('model')
+        return copy_blob(*args, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', check_read_during_restore)
+    assets.restore(original.run_id, target='running')
+    monkeypatch.setattr(bucket, 'read_bytes', read_bytes)
+    assert model.download('model').read_bytes() == b'original-model'
