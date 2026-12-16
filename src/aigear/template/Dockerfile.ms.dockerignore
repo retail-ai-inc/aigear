@@ -20,6 +20,12 @@ src/*
 !src/pipelines/**/model_service_modules/
 !src/pipelines/common/*
 Dockerfile.pl
-requirements_pl.txt
 docker-compose-pl.yml
 Dockerfile.pl.dockerignore
+
+.git
+**/__pycache__
+**/.venv
+**/.pytest_cache
+**/.uv-cache
+**/*.pyc

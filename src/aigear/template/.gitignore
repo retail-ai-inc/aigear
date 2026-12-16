@@ -6,3 +6,12 @@ cloud_function/
 asset/
 
 env.json
+
+.venv/
+.uv-cache/
+.pytest_cache/
+.coverage
+*.py[cod]
+*.whl
+dist/
+build/

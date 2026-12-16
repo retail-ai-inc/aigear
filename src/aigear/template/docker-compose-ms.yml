@@ -7,11 +7,7 @@ services:
     working_dir: /ms
     ports:
       - 50051:50051
-    command: |
-      sh -c "
-      $$VENV_MS/bin/aigear-task grpc --version logistic_regression &&
-      tail -f /dev/null
-      "
+    command: ["/opt/venv/ms/bin/aigear-task", "grpc", "--version", "pipeline_version_1"]
     volumes:
       - .:/ms:rw
 

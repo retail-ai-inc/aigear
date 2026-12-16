@@ -90,8 +90,8 @@ def test_constructor_uses_equivalent_bucket_names(bucket_config, monkeypatch):
     infra = Infra()
     calls = constructors["Bucket"].call_args_list
     assert [call.kwargs for call in calls] == [
-        {"bucket_name": "test-sklearn-pipeline", "location": infra.location, "project_id": infra.project_id},
-        {"bucket_name": "test-sklearn-pipeline-service", "location": infra.location, "project_id": infra.project_id},
+        {"bucket_name": "demo-ml-pipeline", "location": infra.location, "project_id": infra.project_id},
+        {"bucket_name": "demo-ml-pipeline-service", "location": infra.location, "project_id": infra.project_id},
     ]
     assert infra.aigear_config is bucket_config
 
@@ -155,8 +155,8 @@ def test_bucket_operations_with_real_config(bucket_config, method, enabled, caps
     if method != "status":
         assert result is True
     output = capsys.readouterr().out + caplog.text
-    assert "test-sklearn-pipeline)" in output
-    assert "test-sklearn-pipeline-service)" in output
+    assert "demo-ml-pipeline)" in output
+    assert "demo-ml-pipeline-service)" in output
     for resource in (infra.model_bucket, infra.release_model_bucket):
         assert resource.create.call_count == int(enabled and method == "create")
         assert resource.delete.call_count == int(enabled and method == "delete")
