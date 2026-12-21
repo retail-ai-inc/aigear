@@ -80,6 +80,8 @@ def reconcile_writes(bucket, manifest):
         try:
             meta = bucket.get_metadata(f"{prefix}/{intent.path}")
         except ObjectNotFound:
+            if getattr(bucket, "managed", False) and intent.expected_generation == "0":
+                bucket._discard_reservation(f"{prefix}/{intent.path}", intent.write_id)
             if intent.expected_generation != "0":
                 raise OperationIncomplete("Prior output disappeared during write", phase="reconcile")
             continue

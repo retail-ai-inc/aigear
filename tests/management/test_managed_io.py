@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from unittest.mock import Mock
 
+from aigear.common.schema.bucket_schema import StorageError
 from aigear.common.asset_context import RunOwnership, active_context
 from aigear.common.asset_runtime import workflow_step
 from aigear.common.schema.bucket_schema import ObjectNotFound
@@ -89,11 +90,11 @@ def test_failed_partial_output_is_cleaned_and_cannot_be_read(project):
 def test_timeout_after_upload_is_reconciled_before_failure_cleanup(project, monkeypatch):
     config, m = project
     client = m['feature'].bucket_client
-    original = client.write_bytes
+    original = client.upload
     def timed_out(*args, **kwargs):
         original(*args, **kwargs)
         raise TimeoutError('upload response lost')
-    monkeypatch.setattr(client, 'write_bytes', timed_out)
+    monkeypatch.setattr(client, 'upload', timed_out)
     with pytest.raises(TimeoutError):
         with workflow_step('v1', 'features', config):
             put(m['feature'], 'x')
@@ -134,13 +135,15 @@ def test_cross_step_output_ownership_rejects_before_write(project):
     assert m['feature'].download('x').read_bytes() == b'data'
 
 
-def test_cache_corruption_refetches_and_generation_change_rejects(project):
+def test_local_corruption_rejected_and_generation_change_rejects(project):
     config, m = project
     with workflow_step('v1', 'producer', config):
         put(m['feature'], 'x')
     target = m['feature'].download('x')
     target.write_bytes(b'corrupt')
-    assert m['feature'].download('x').read_bytes() == b'data'
+    from aigear.management.asset_errors import IntegrityError
+    with pytest.raises(IntegrityError):
+        m['feature'].download('x')
     m['feature'].bucket_client.write_bytes('running/v1/feature/x', b'changed')
     with pytest.raises(InvalidArtifact):
         m['feature'].download('x')
@@ -151,8 +154,8 @@ def test_failed_read_does_not_record_input(project, monkeypatch):
     with workflow_step('v1', 'producer', config):
         put(m['feature'], 'x')
     with workflow_step('v1', 'management', config):
-        monkeypatch.setattr(m['feature'].bucket_client, 'read_bytes', lambda *a, **k: (_ for _ in ()).throw(OSError('download failed')))
-        with pytest.raises(OSError):
+        monkeypatch.setattr('aigear.management.asset.file_digest', lambda *a, **k: (_ for _ in ()).throw(OSError('download failed')))
+        with pytest.raises(StorageError):
             m['feature'].download('x')
         assert active_context().current()[0].pending_step.inputs == []
 
@@ -265,11 +268,11 @@ def test_external_download_holds_workspace_until_return_or_error(project, monkey
     with workflow_step('v1', 'features', config):
         put(feature, 'x')
     ownership = RunOwnership(feature.bucket_client, 'v1')
-    read_bytes = feature.bucket_client.read_bytes
+    from aigear.management.asset import file_digest
     observed = []
 
     def read_with_writer(key, **kwargs):
-        if key == 'running/v1/feature/x':
+        if key.name == 'x':
             observed.append(ownership.read()[0].reader_tokens)
             with pytest.raises(ExecutionConflict, match='active readers'):
                 with workflow_step('v1', 'features', config):
@@ -278,11 +281,11 @@ def test_external_download_holds_workspace_until_return_or_error(project, monkey
                 pass
             if fail_read:
                 raise OSError('read failed')
-        return read_bytes(key, **kwargs)
+        return file_digest(key, **kwargs)
 
-    monkeypatch.setattr(feature.bucket_client, 'read_bytes', read_with_writer)
+    monkeypatch.setattr('aigear.management.asset.file_digest', read_with_writer)
     if fail_read:
-        with pytest.raises(OSError, match='read failed'):
+        with pytest.raises(StorageError, match="download"):
             feature.download('x')
     else:
         assert feature.download('x').read_bytes() == b'data'

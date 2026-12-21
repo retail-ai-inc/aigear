@@ -1,13 +1,13 @@
 """Transactional local object store.
 
-Objects are readable at their bucket-relative paths. Immutable recovery payloads
-and version metadata live outside that tree. A durable projection journal lets
-the next locked operation repair readable files after a process crash. SQLite's
-OS locks serialize compare/write across processes.
+Managed workspaces keep only control records in SQLite and one ordinary file
+per asset. The raw bucket protocol retains its legacy projection journal for
+direct callers and old-store compatibility. SQLite locks serialize CAS.
 """
 from __future__ import annotations
 
 import hashlib
+import shutil
 import json
 import os
 import sqlite3
@@ -20,7 +20,8 @@ from pathlib import Path
 from aigear.common.schema.bucket_schema import BucketABC, BucketLifecycle, ObjectMetadata, ObjectNotFound
 from aigear.db.storage_common import atomic_file, check_version, crc32c, storage_call, utc, version
 from aigear.management.asset_errors import IntegrityError, InvalidAssetPath
-from aigear.management.asset_paths import relative_path, resolve_under
+from aigear.management.asset_paths import local_member, relative_path, resolve_under
+from aigear.db.storage_common import file_digest, verified_target, MANIFEST_LIMIT
 
 
 class _Transaction:
@@ -56,7 +57,7 @@ def _transactions(*clients):
                 connection.execute("BEGIN IMMEDIATE")
                 transaction = _Transaction(connection, unique[key])
                 transactions[key] = transaction
-                if not unique[key].readonly:
+                if not unique[key].readonly and not unique[key].managed:
                     unique[key]._recover(transaction)
             yield transactions
             # Commit the changed destination before releasing the read-only
@@ -95,6 +96,11 @@ class LocalGCSMock(BucketABC):
     readonly = False
 
     def __init__(self, project_id, bucket_name):
+        from aigear.management.asset_paths import LocalAssetRoots
+        managed = isinstance(bucket_name, LocalAssetRoots)
+        if managed:
+            bucket_name = bucket_name.bucket
+        self.managed = managed
         super().__init__(project_id, bucket_name or "gcs_mock")
         self.bucket_path = Path(bucket_name or "gcs_mock")
         self._root = self.bucket_path.resolve()
@@ -103,7 +109,7 @@ class LocalGCSMock(BucketABC):
         if self._private_root.resolve() != self._private_root:
             raise InvalidAssetPath("Local control root must not be a directory link")
         digest = hashlib.sha256(os.path.normcase(str(self._root)).encode()).hexdigest()
-        self._state = self._private_root / digest
+        self._state = self._private_root / ("managed-" + self._root.name if managed else digest)
         if self._state.resolve() != self._state:
             raise InvalidAssetPath("Local control store must not be a directory link")
         self._database = resolve_under(self._state, "metadata.sqlite3")
@@ -117,6 +123,8 @@ class LocalGCSMock(BucketABC):
                     CREATE TABLE IF NOT EXISTS bucket (
                         id INTEGER PRIMARY KEY CHECK(id=1), sequence INTEGER NOT NULL,
                         metageneration INTEGER NOT NULL, lifecycle TEXT NOT NULL);
+                    CREATE TABLE IF NOT EXISTS reservations (
+                        name TEXT PRIMARY KEY, write_id TEXT NOT NULL);
                     CREATE TABLE IF NOT EXISTS objects (
                         name TEXT PRIMARY KEY, generation TEXT NOT NULL,
                         metageneration TEXT NOT NULL, size INTEGER NOT NULL,
@@ -125,8 +133,9 @@ class LocalGCSMock(BucketABC):
                 """)
                 connection.execute("INSERT OR IGNORE INTO bucket VALUES (1, ?, 1, '[]')",
                                    (time.time_ns(),))
-            with _transactions(self):
-                pass  # Recover readable files before returning a reopened store.
+            if not managed:
+                with _transactions(self):
+                    pass  # Recover projections only for legacy raw buckets.
 
     def _connect(self):
         if self.readonly:
@@ -159,7 +168,27 @@ class LocalGCSMock(BucketABC):
                               row["size"], row["crc32c"], custom_time,
                               json.loads(row["metadata"]), row["content_type"])
 
+    def _reserve(self, name, write_id):
+        with storage_call("reserve"), _transactions(self) as transactions:
+            tx = transactions[str(self._database)]
+            tx.execute("INSERT OR REPLACE INTO reservations VALUES (?, ?)", (name, write_id))
+
+    def _discard_reservation(self, name, write_id):
+        with storage_call("discard"), _transactions(self) as transactions:
+            tx = transactions[str(self._database)]
+            if tx.execute("DELETE FROM reservations WHERE name=? AND write_id=?", (name, write_id)).rowcount:
+                if not tx.execute("SELECT 1 FROM objects WHERE name=?", (name,)).fetchone():
+                    self._member(name).unlink(missing_ok=True)
+
+    def _member(self, name):
+        return local_member(self._root, name) if self.managed else resolve_under(self._root, name)
+
     def _data(self, row):
+        if self.managed:
+            data = row["payload"] if isinstance(row["payload"], bytes) else self._member(row["name"]).read_bytes()
+            if (len(data), crc32c(data)) != (row["size"], row["crc32c"]):
+                raise IntegrityError("Local file changed", phase="read")
+            return data
         data = (self._state / row["payload"]).read_bytes()
         if len(data) != row["size"] or crc32c(data) != row["crc32c"]:
             raise IntegrityError("Local payload failed checksum validation", phase="read")
@@ -228,6 +257,39 @@ class LocalGCSMock(BucketABC):
     def _put(self, transaction, name, data, condition, custom_time, metadata, content_type):
         row = transaction.execute("SELECT * FROM objects WHERE name=?", (name,)).fetchone()
         check_version(row["generation"] if row else "0", condition)
+        if self.managed:
+            control = name.endswith("/manifest.json") or name.startswith("runtime/")
+            if control:
+                if not isinstance(data, bytes) or len(data) > MANIFEST_LIMIT:
+                    raise IntegrityError("Invalid control record", phase="write")
+                payload, size, checksum = data, len(data), crc32c(data)
+            else:
+                target = self._member(name)
+                payload = ""
+                if data == target:
+                    write_id = (metadata or {}).get("aigear_write_id")
+                    if not transaction.execute("DELETE FROM reservations WHERE name=? AND write_id=?",
+                                               (name, write_id)).rowcount:
+                        raise IntegrityError("Missing local write reservation", phase="upload")
+                if data != target and row is None and target.exists():
+                    raise IntegrityError("Unmanaged file occupies destination", phase="write")
+                if isinstance(data, Path):
+                    size, checksum = file_digest(data)
+                    if target != data:
+                        with verified_target(target, size, checksum) as temp:
+                            shutil.copyfile(data, temp)
+                else:
+                    size, checksum = len(data), crc32c(data)
+                    atomic_file(target, data)
+                if row is None and data != target:
+                    transaction.created.append(target)
+            transaction.execute("UPDATE bucket SET sequence=sequence+1 WHERE id=1")
+            generation = str(transaction.execute("SELECT sequence FROM bucket").fetchone()[0])
+            transaction.execute("INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                (name, generation, "1", size, checksum,
+                                 custom_time.isoformat() if custom_time else None,
+                                 json.dumps(metadata or {}), content_type, payload))
+            return self._metadata(self._row(transaction, name))
         if row is None and resolve_under(self._root, name).exists():
             raise IntegrityError("Unmanaged local file occupies the object path", phase="upload")
         transaction.execute("UPDATE bucket SET sequence=sequence+1 WHERE id=1")
@@ -258,6 +320,12 @@ class LocalGCSMock(BucketABC):
         target = Path(local_blob_path).resolve()
         if target.is_relative_to(self._root) or target.is_relative_to(self._private_root):
             raise InvalidAssetPath("Download cache must be outside the bucket and control roots")
+        if self.managed:
+            meta = self.get_metadata(bucket_blob_name)
+            check_version(meta.generation, version(generation), fixed=True)
+            with verified_target(target, meta.size, meta.crc32c) as temp:
+                shutil.copyfile(self._member(bucket_blob_name), temp)
+            return
         data = self.read_bytes(bucket_blob_name, generation=generation)
         with storage_call("download"):
             atomic_file(target, data)
@@ -265,7 +333,7 @@ class LocalGCSMock(BucketABC):
     def upload(self, local_blob_name, bucket_blob_name, *, if_generation_match=None,
                custom_time=None, metadata=None, content_type=None):
         with storage_call("upload"):
-            return self.write_bytes(bucket_blob_name, Path(local_blob_name).read_bytes(),
+            return self.write_bytes(bucket_blob_name, Path(local_blob_name) if self.managed else Path(local_blob_name).read_bytes(),
                                     if_generation_match=if_generation_match, custom_time=custom_time,
                                     metadata=metadata, content_type=content_type)
 
@@ -282,9 +350,12 @@ class LocalGCSMock(BucketABC):
         with storage_call("copy"), _transactions(self, destination) as transactions:
             source = self._row(transactions[str(self._database)], source_name)
             check_version(source["generation"], source_generation, fixed=True)
+            data = self._member(source_name) if self.managed else self._data(source)
+            if self.managed and file_digest(data) != (source["size"], source["crc32c"]):
+                raise IntegrityError("Copy source changed", phase="copy")
             # Both stores remain locked until the destination pointer commits.
             return destination._put(transactions[str(destination._database)], target_name,
-                                    self._data(source), condition, custom_time,
+                                    data, condition, custom_time,
                                     json.loads(source["metadata"]) if metadata is None else metadata, source["content_type"])
 
     def delete(self, name, *, if_generation_match):
@@ -295,6 +366,10 @@ class LocalGCSMock(BucketABC):
             row = self._row(transaction, name)
             check_version(row["generation"], condition)
             transaction.execute("DELETE FROM objects WHERE name=?", (name,))
+            if self.managed:
+                if not isinstance(row["payload"], bytes):
+                    self._member(name).unlink(missing_ok=True)
+                return
             transaction.project(name, row, None)
             transaction.obsolete.append(self._state / row["payload"])
 

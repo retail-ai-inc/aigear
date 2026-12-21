@@ -1,9 +1,18 @@
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Generic, TypeVar, overload
+from contextlib import nullcontext
+from dataclasses import dataclass
+from datetime import datetime
+from enum import StrEnum
+from tempfile import TemporaryDirectory
+from aigear.management.assets import Assets
+from aigear.management.asset_paths import ARTIFACT_CATEGORIES, category_segment
+from aigear.management.asset_errors import InvalidAssetTypeError, InvalidAssetPath, AssetNotFoundError, MissingArtifact
 
 from aigear.common.asset_context import RunOwnership, active_context
+from aigear.common.config import AigearConfig
 from aigear.db.bucket import LocalGCSMock, RealGCS
-from aigear.db.storage_common import atomic_file, crc32c
+from aigear.db.storage_common import file_digest, storage_call
 from aigear.management.asset_errors import ExecutionConflict, IntegrityError, InvalidArtifact
 from aigear.management.asset_paths import artifact_path, identifier, local_asset_roots, resolve_under, workspace_prefix
 from aigear.management.artifact_validity import valid_step
@@ -11,21 +20,19 @@ from aigear.management.manifest import ManagedInput, ObjectVersion
 from aigear.management.managed_io import finish_write, prepare_write
 
 
-class AssetManagement:
-    def __init__(self, pipeline_version: str, data_type: Literal["dataset", "feature", "training"],
-                 project_id=None, bucket_name=None, bucket_on=True):
-        self.pipeline_version = identifier(pipeline_version)
-        self.project_dir = Path.cwd()
-        self.data_type = data_type
-        artifact_path(f"{data_type}/file")
-        self.local_asset_path = self.project_dir / "asset"
-        if bucket_on:
-            self.bucket_client = RealGCS(project_id, bucket_name)
-        else:
-            if not bucket_name:
-                raise ValueError("bucket_name is required when bucket_on=False (local mode).")
-            self.bucket_client = LocalGCSMock(project_id, local_asset_roots(self.project_dir, bucket_name, pipeline_version).bucket)
-        self._cache_name = bucket_name
+class _FileIO:
+    _work = None
+
+    @property
+    def _local(self):
+        return isinstance(self.bucket_client, LocalGCSMock) and self.bucket_client.managed
+
+    def _path(self, name):
+        if not isinstance(name, str):
+            raise TypeError("Expected a file name")
+        if name.endswith("/"):
+            raise InvalidAssetPath("Expected a file")
+        return artifact_path(f"{self.data_type}/{name}")
 
     def _context(self, required=True):
         context = active_context(required=required)
@@ -44,10 +51,12 @@ class AssetManagement:
             manifest, _ = context.current()
         if manifest.pending_operation:
             raise ExecutionConflict("Workspace operation prevents reading", phase="download")
-        path = artifact_path(f"{self.data_type}/{file_name}")
+        path = self._path(file_name)
         found = [(name, step) for name, step in manifest.steps.items() if any(o.path == path for o in step.outputs)]
+        if not found:
+            raise MissingArtifact("File has no committed producer", phase="download")
         if len(found) != 1:
-            raise InvalidArtifact("File has no committed producer", phase="download")
+            raise InvalidArtifact("Ambiguous producer", phase="download")
         name, step = found[0]
         if context and name == context.step:
             raise InvalidArtifact("A step cannot consume its own production", phase="download")
@@ -74,49 +83,282 @@ class AssetManagement:
 
     def _download(self, file_name: str) -> Path:
         output, source, context = self._source(file_name)
-        roots = local_asset_roots(self.project_dir, self._cache_name, self.pipeline_version)
-        target = resolve_under(roots.cache, f"{output.generation}/{output.path}")
-        cached = target.read_bytes() if target.is_file() else None
-        if cached is None or len(cached) != output.size or crc32c(cached) != output.crc32c:
-            data = self.bucket_client.read_bytes(source.observed_object.key, generation=output.generation)
-            if len(data) != output.size or crc32c(data) != output.crc32c:
-                raise IntegrityError("Downloaded artifact checksum differs", phase="download")
-            atomic_file(target, data)
+        key = source.observed_object.key
+        if self._local:
+            target = self.bucket_client._member(key)
+            if not target.is_file():
+                raise IntegrityError("Local artifact missing", phase="download")
+            with storage_call("download"):
+                if file_digest(target) != (output.size, output.crc32c):
+                    raise IntegrityError("Local file changed", phase="download")
+        else:
+            target = self.get_local_path(file_name)
+            self.bucket_client.download(key, target, generation=output.generation)
+            if file_digest(target) != (output.size, output.crc32c):
+                target.unlink(missing_ok=True)
+                raise IntegrityError("Downloaded file changed", phase="download")
         confirmed, confirmed_source, _ = self._source(file_name)
         if (confirmed, confirmed_source) != (output, source):
             raise InvalidArtifact("Artifact changed while reading", phase="download")
         self._record(context, source)
         return target
 
-    def upload(self, file_name: str) -> None:
+    def _address(self, name):
+        key = self.get_bucket_blob(name)
+        if self._local:
+            return str(self.bucket_client._member(key))
+        return f"gs://{self.bucket_client.bucket_name}/{key}"
+
+    def _upload(self, file_name: str) -> str:
         context = self._context()
-        data = self.get_local_path(file_name).read_bytes()
-        intent = prepare_write(context, artifact_path(f"{self.data_type}/{file_name}"))
-        meta = self.bucket_client.write_bytes(self.get_bucket_blob(file_name), data,
+        path = self.get_local_path(file_name)
+        member = self._path(file_name)
+        manifest, _ = context.current()
+        intent = next((w for w in manifest.pending_step.writes if w.path == member), None)
+        if intent is None or not self._local:
+            intent = prepare_write(context, member)
+        meta = self.bucket_client.upload(path, self.get_bucket_blob(file_name),
             if_generation_match=intent.expected_generation, metadata={"aigear_write_id": intent.write_id})
         finish_write(context, intent, meta)
+        return self._address(file_name)
 
-    def copy_blob(self, source_file_name: str, destination_file_name: str) -> None:
+    def _copy(self, source_file_name: str, destination_file_name: str) -> str:
         context = self._context()
         output, source, _ = self._source(source_file_name)
-        data = self.bucket_client.read_bytes(source.observed_object.key, generation=output.generation)
-        if len(data) != output.size or crc32c(data) != output.crc32c:
-            raise IntegrityError("Copy source checksum differs", phase="copy")
         self._record(context, source)
-        intent = prepare_write(context, artifact_path(f"{self.data_type}/{destination_file_name}"))
-        meta = self.bucket_client.write_bytes(self.get_bucket_blob(destination_file_name), data,
-            if_generation_match=intent.expected_generation, metadata={"aigear_write_id": intent.write_id})
+        intent = prepare_write(context, self._path(destination_file_name))
+        meta = self.bucket_client.copy_blob(source.observed_object.key, self.get_bucket_blob(destination_file_name),
+            source_generation=output.generation, if_generation_match=intent.expected_generation,
+            metadata={"aigear_write_id": intent.write_id})
+        if (meta.size, meta.crc32c) != (output.size, output.crc32c):
+            raise IntegrityError("Copy checksum differs", phase="copy")
         finish_write(context, intent, meta)
+        return self._address(destination_file_name)
 
     def get_local_path(self, local_file_name: str) -> Path:
-        path = artifact_path(f"{self.data_type}/{local_file_name}")
+        path = self._path(local_file_name)
         context = self._context(required=False)
-        root = self.local_asset_path / self.pipeline_version
-        if context is not None:
-            root = resolve_under(root, f".staging/{context.worker}")
-        target = resolve_under(root, path)
+        if self._local:
+            target = self.bucket_client._member(self.get_bucket_blob(local_file_name))
+            if context:
+                manifest, _ = context.current()
+                pending = manifest.pending_step
+                if not any(w.path == path for w in pending.writes):
+                    if target.exists() and not any(o.path == path for o in pending.outputs):
+                        if any(o.path == path for step in manifest.steps.values() for o in step.outputs):
+                            raise InvalidAssetPath("Output already owned by another producer")
+                        raise ExecutionConflict("Unmanaged local destination", phase="write")
+                    intent = prepare_write(context, path)
+                    self.bucket_client._reserve(self.get_bucket_blob(local_file_name), intent.write_id)
+        else:
+            session = getattr(self, "manager", self)
+            worker = context.worker if context else None
+            if session._work is None or getattr(session, "_worker", None) != worker:
+                session._worker = worker
+                session._work = TemporaryDirectory(prefix="aigear-")
+                if context:
+                    context.resources.callback(session._work.cleanup)
+            target = resolve_under(Path(session._work.name), path)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
     def get_bucket_blob(self, bucket_file_name: str) -> str:
-        return f"{workspace_prefix(self.pipeline_version)}/{artifact_path(f'{self.data_type}/{bucket_file_name}')}"
+        return f"{workspace_prefix(self.pipeline_version)}/{self._path(bucket_file_name)}"
+
+
+class AssetManagement(_FileIO):
+    @classmethod
+    def from_config(cls, pipeline_version: str, data_type: Literal["dataset", "feature", "training"]):
+        """Use the same training bucket and storage mode as the pipeline runtime."""
+        gcp = AigearConfig.get_config().gcp
+        return cls(pipeline_version, data_type, project_id=gcp.gcp_project_id,
+                   bucket_name=gcp.bucket.train_bucket.bucket_name, bucket_on=gcp.bucket.on)
+
+    def __init__(self, pipeline_version: str, data_type: Literal["dataset", "feature", "training"],
+                 project_id=None, bucket_name=None, bucket_on=True):
+        self.pipeline_version = identifier(pipeline_version)
+        self.project_dir = Path.cwd()
+        if not isinstance(data_type, str) or data_type.split("/")[0] not in ARTIFACT_CATEGORIES:
+            raise InvalidAssetPath("Expected dataset, feature or training")
+        self.data_type = data_type
+        artifact_path(f"{data_type}/file")
+        self.local_asset_path = self.project_dir / "asset"
+        if bucket_on:
+            self.bucket_client = RealGCS(project_id, bucket_name)
+        else:
+            if not bucket_name:
+                raise ValueError("bucket_name is required when bucket_on=False (local mode).")
+            self.bucket_client = LocalGCSMock(project_id, local_asset_roots(self.project_dir, bucket_name, pipeline_version))
+
+    def upload(self, file_name: str) -> None:
+        self._upload(file_name)
+
+    def copy_blob(self, source_file_name: str, destination_file_name: str) -> None:
+        self._copy(source_file_name, destination_file_name)
+
+
+class AssetType(StrEnum):
+    DATASET = "dataset"
+    FEATURES = "features"
+    TRAINING = "training"
+    CHECKPOINT = "checkpoint"
+    METRICS = "metrics"
+    REPORT = "report"
+
+
+@dataclass(frozen=True)
+class AssetMetadata:
+    path: str
+    size: int
+    crc32c: str
+    generation: str | None
+    updated_at: datetime
+
+
+T = TypeVar("T", bound=StrEnum)
+_UNSET = object()
+
+
+def _argument(value, alias, default=_UNSET):
+    if alias is not _UNSET:
+        if value is not _UNSET:
+            raise TypeError("Specify only one asset_type or data_type argument")
+        return alias
+    if value is default is _UNSET:
+        raise TypeError("asset_type is required")
+    return default if value is _UNSET else value
+
+
+class AssetManager(Assets, Generic[T]):
+    def __init__(self, pipeline_version, *, asset_type_enum=AssetType, **kwargs):
+        if not isinstance(asset_type_enum, type) or not issubclass(asset_type_enum, StrEnum):
+            raise TypeError("Expected a StrEnum class")
+        members = asset_type_enum.__members__
+        self._values = frozenset(category_segment(m.value) for m in members.values())
+        if not members or len(members) != len(self._values):
+            raise InvalidAssetTypeError("Expected a nonempty enum without aliases")
+        self._enum = asset_type_enum
+        self._work = None
+        super().__init__(pipeline_version, **kwargs)
+
+    @classmethod
+    @overload
+    def from_config(cls, pipeline_version: str) -> "AssetManager[AssetType]": ...
+
+    @classmethod
+    @overload
+    def from_config(cls, pipeline_version: str, *, asset_type_enum: type[T]) -> "AssetManager[T]": ...
+
+    @classmethod
+    @overload
+    def from_config(cls, pipeline_version: str, *, data_type_enum: type[T]) -> "AssetManager[T]": ...
+
+    @classmethod
+    def from_config(cls, pipeline_version, *, asset_type_enum=_UNSET, data_type_enum=_UNSET):
+        enum = _argument(asset_type_enum, data_type_enum, AssetType)
+        gcp = AigearConfig.get_config().gcp
+        settings = gcp.bucket
+        manager = cls(pipeline_version, asset_type_enum=enum, project_id=gcp.gcp_project_id,
+                      bucket_name=settings.train_bucket.bucket_name, bucket_on=settings.on,
+                      release_bucket_name=getattr(getattr(settings, "release_bucket", None), "bucket_name", None))
+        manager._settings = settings
+        return manager
+
+    def _resolve(self, value):
+        if type(value) is self._enum:
+            value = value.value
+        elif type(value) is not str:
+            raise TypeError(f"Expected {self._enum.__name__} or str, got {value!r}. Allowed {sorted(self._values)}")
+        if value not in self._values:
+            raise InvalidAssetTypeError(f"Unknown type {value!r}. Allowed {sorted(self._values)}")
+        return value
+
+    def switch(self, asset_type: T | str = _UNSET, *, data_type=_UNSET) -> "AssetScope[T]":
+        return AssetScope(self, _argument(asset_type, data_type))
+
+    def close(self):
+        if self._work:
+            self._work.cleanup()
+            self._work = None
+        for client in (self._client, self._release_client):
+            if client:
+                client.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.close()
+
+
+@dataclass(frozen=True)
+class AssetScope(_FileIO, Generic[T]):
+    manager: AssetManager[T]
+    data_type: str
+
+    def __post_init__(self):
+        object.__setattr__(self, "data_type", self.manager._resolve(self.data_type))
+
+    @property
+    def pipeline_version(self):
+        return self.manager.pipeline_version
+
+    @property
+    def bucket_client(self):
+        return self.manager._bucket
+
+    def upload(self, file_name: str) -> str:
+        return self._upload(file_name)
+
+    def copy_blob(self, source_file_name: str, destination_file_name: str) -> str:
+        return self._copy(source_file_name, destination_file_name)
+
+    def _query(self, name=None):
+        prefix = self.data_type + "/"
+        wanted = self._path(name) if name is not None else None
+        if not self.manager.bucket_on and active_context(required=False) is None:
+            roots = local_asset_roots(self.manager.project_dir, self.manager.bucket_name, self.pipeline_version)
+            from aigear.db.local_bucket import LocalBucketReader
+            reader = LocalBucketReader(self.manager.project_id, roots)
+            if not reader._database.exists():
+                return {}
+        context = self._context(required=False)
+        owner = RunOwnership(self.bucket_client, self.pipeline_version)
+        with nullcontext() if context else owner.external_read():
+            manifest, _ = context.current() if context else owner.read()
+            found = {}
+            for producer, step in manifest.steps.items():
+                if step.status != "succeeded" or (context and producer == context.step):
+                    continue
+                for obj in step.outputs:
+                    if not obj.path.startswith(prefix) or (wanted and wanted != obj.path):
+                        continue
+                    relative = obj.path[len(prefix):]
+                    if relative in found:
+                        raise InvalidArtifact("Ambiguous producer", phase="query")
+                    try:
+                        valid_step(manifest, producer, self.bucket_client, workspace_prefix(self.pipeline_version))
+                    except InvalidArtifact as exc:
+                        raise IntegrityError("Committed artifact is invalid", phase="query", cause=exc) from exc
+                    if not self.manager.bucket_on:
+                        path = self.bucket_client._member(self.get_bucket_blob(relative))
+                        with storage_call("query"):
+                            if not path.is_file() or file_digest(path) != (obj.size, obj.crc32c):
+                                raise IntegrityError("Local artifact changed", phase="query")
+                    found[relative] = AssetMetadata(relative, obj.size, obj.crc32c,
+                                                   obj.generation if self.manager.bucket_on else None, step.completed_at)
+            return found
+
+    def exists(self, name: str) -> bool:
+        self._path(name)
+        return name in self._query(name)
+
+    def list_files(self) -> list[str]:
+        return sorted(self._query())
+
+    def get_metadata(self, name: str) -> AssetMetadata:
+        self._path(name)
+        result = self._query(name)
+        if name not in result:
+            raise AssetNotFoundError("No committed file", phase="query")
+        return result[name]

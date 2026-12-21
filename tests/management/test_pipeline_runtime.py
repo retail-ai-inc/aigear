@@ -97,9 +97,11 @@ def test_process_exit_and_recovery(runtime):
     script = '''
 import os
 from aigear.db.bucket import LocalGCSMock
+from aigear.management.asset_paths import local_asset_roots
+from pathlib import Path
 from aigear.common.asset_context import RunOwnership
 from aigear.management.pipeline_runtime import acquire_local
-owner = RunOwnership(LocalGCSMock("project", "asset/buckets/train"), "v1")
+owner = RunOwnership(LocalGCSMock("project", local_asset_roots(Path.cwd(), "train", "v1")), "v1")
 run = acquire_local(owner, ["a"], ["a"], "full", "test")
 attempt = owner.prepare_step(run.run_id, run.owner_token, "a")
 with owner.claim(run.run_id, run.owner_token, "a", attempt.step_attempt_token):

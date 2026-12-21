@@ -3,6 +3,10 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from dataclasses import dataclass, field
+from aigear.management.manifest import AssetActionStatus
+from aigear.management.asset_paths import release_prefix, local_member
+from aigear.db.storage_common import file_digest, storage_call
 import logging
 from uuid import uuid4
 
@@ -26,6 +30,23 @@ def _step_identity(step):
     value['outputs'] = sorted([{k: v for k, v in output.items() if k != 'generation'}
                                for output in value['outputs']], key=lambda output: output['path'])
     return value
+
+
+@dataclass(frozen=True)
+class SkippedAction:
+    pipeline_version: str
+    run_id: str | None = None
+    target: str | None = None
+    keep_latest: int | None = None
+    dry_run: bool = False
+    status = AssetActionStatus.SKIPPED
+    reason = "local_mode"
+    release_uri = backup_uri = source_pipeline_version = target_uri = operation_status = operation_id = None
+    files: list = field(default_factory=list)
+    retained: list = field(default_factory=list)
+    planned: list = field(default_factory=list)
+    retired: list = field(default_factory=list)
+    incomplete: list = field(default_factory=list)
 
 
 class Assets:
@@ -56,6 +77,7 @@ class Assets:
         result.pipeline_version, result._client = pipeline_version, bucket
         result.project_dir = Path.cwd()
         result.project_id, result.bucket_name = bucket.project_id, bucket.bucket_name
+        result.bucket_on = not getattr(bucket, "managed", False)
         result._settings = None
         result._release_client = None
         result._release_name = None
@@ -67,14 +89,33 @@ class Assets:
             if self._release_name is None:
                 raise ValueError('release_bucket_name is required with an explicit bucket binding')
             self._release_client = (RealGCS(self.project_id, self._release_name) if self.bucket_on else
-                LocalGCSMock(self.project_id, local_asset_roots(self.project_dir, self._release_name, self.pipeline_version).bucket))
+                LocalGCSMock(self.project_id, local_asset_roots(self.project_dir, self._release_name, self.pipeline_version)))
         return self._release_client
 
+    def _skip(self, operation, **kwargs):
+        logger.info("asset_action_skipped", extra=dict(operation=operation, pipeline_version=self.pipeline_version,
+                                                      backend="LocalGCSMock", reason="local_mode"))
+        return SkippedAction(self.pipeline_version, **kwargs)
+
     def publish(self, *, path=None, extra_files=None):
+        return self.publish_to_release_bucket(path=path, extra_files=extra_files)
+
+    def publish_to_release_bucket(self, *, path=None, extra_files=None):
+        if not self.bucket_on:
+            release_prefix(self.pipeline_version, path)
+            from aigear.management.release import publication_extras
+            publication_extras(extra_files)
+            return self._skip("publish")
         from aigear.management.release import ReleaseManager
         return self._with_terminal_recovery(lambda: ReleaseManager(self).publish(path=path, extra_files=extra_files))
 
     def rollback(self, *, path=None):
+        return self.rollback_release(path=path)
+
+    def rollback_release(self, *, path=None):
+        if not self.bucket_on:
+            release_prefix(self.pipeline_version, path)
+            return self._skip("rollback")
         from aigear.management.release import ReleaseManager
         return self._with_terminal_recovery(lambda: ReleaseManager(self).rollback(path=path))
 
@@ -108,8 +149,17 @@ class Assets:
     @property
     def _bucket(self):
         if self._client is None:
-            self._client = (RealGCS(self.project_id, self.bucket_name) if self.bucket_on else
-                LocalGCSMock(self.project_id, local_asset_roots(self.project_dir, self.bucket_name, self.pipeline_version).bucket))
+            context = active_context(required=False)
+            roots = None if self.bucket_on else local_asset_roots(self.project_dir, self.bucket_name, self.pipeline_version)
+            if context:
+                client = context.ownership.bucket
+                expected = self.bucket_name if self.bucket_on else roots.bucket
+                if (context.ownership.pipeline_version != self.pipeline_version
+                        or str(client.bucket_name) != str(expected)
+                        or isinstance(client, LocalGCSMock) == self.bucket_on):
+                    raise ExecutionConflict("Active context belongs to another workspace", phase="context")
+                return client
+            self._client = RealGCS(self.project_id, self.bucket_name) if self.bucket_on else LocalGCSMock(self.project_id, roots)
         return self._client
 
     def _ownership(self):
@@ -152,7 +202,7 @@ class Assets:
         prefix = snapshot_prefix(snapshot.location, snapshot.pipeline_version, snapshot.run_id, snapshot.run_started_at)
         phase = operation.phase if operation else 'idle'
         return SnapshotInfo(pipeline_version=self.pipeline_version, run_id=snapshot.run_id, location=snapshot.location,
-            uri=f'gs://{self.bucket_name}/{prefix}', registered_at=snapshot.registered_at,
+            uri=(f'gs://{self.bucket_name}/{prefix}' if self.bucket_on else str(local_member(self._bucket.bucket_path, prefix))), registered_at=snapshot.registered_at,
             included_steps=snapshot.included_steps, sealed=snapshot.sealed, committed=snapshot.committed,
             integrity_status='unverified', operation_status=phase if phase in {'idle', 'preparing', 'copying', 'moving', 'cleaning', 'incomplete', 'completed'} else 'incomplete',
             operation_id=operation.operation_id if operation else None,
@@ -167,7 +217,7 @@ class Assets:
 
     def _logical_snapshots(self):
         from aigear.management.snapshot_transfer import _same_members
-        values = self._snapshots(('assets', 'trash'))
+        values = self._snapshots(('assets', 'trash') if self.bucket_on else ('assets',))
         runs = {}
         for meta, snapshot in values:
             runs.setdefault(snapshot.run_id, []).append((meta, snapshot))
@@ -273,6 +323,9 @@ class Assets:
         return result
 
     def retire(self, keep_latest, *, dry_run=False):
+        if not self.bucket_on:
+            RetirementResult(keep_latest=keep_latest, dry_run=dry_run)
+            return self._skip("retire", keep_latest=keep_latest, dry_run=dry_run)
         if dry_run:
             return self._retire(keep_latest, dry_run=dry_run)
         return self._with_terminal_recovery(lambda: self._retire(keep_latest, dry_run=dry_run))
@@ -355,6 +408,11 @@ class Assets:
         return result
 
     def restore(self, run_id, *, target='assets'):
+        if not self.bucket_on:
+            identifier(run_id)
+            if target not in {"assets", "running"}:
+                raise ValueError("Restore target must be assets or running")
+            return self._skip("restore", run_id=run_id, target=target)
         return self._with_terminal_recovery(lambda: self._restore(run_id, target=target))
 
     def _restore(self, run_id, *, target='assets'):
@@ -488,7 +546,16 @@ class Assets:
                 and set(execution.expected_steps).issubset(execution.committed_steps))
 
     def register(self):
-        return self._with_terminal_recovery(self._register)
+        if self.bucket_on:
+            return self._with_terminal_recovery(self._register)
+        try:
+            return self._register()
+        except Exception as exc:
+            current, _ = self._ownership().read()
+            pending = current.pending_operation
+            if pending and pending.kind == "register" and pending.operation_id == getattr(exc, "operation_id", None):
+                self._abort_registration(pending)
+            raise
 
     def _register(self):
         ownership = self._ownership()
@@ -528,6 +595,13 @@ class Assets:
                     raise SnapshotConflict('Existing snapshot member is no longer valid', phase='register', cause=exc) from exc
                 raise
         if previous:
+            if not self.bucket_on:
+                for group, root in ((manifest, workspace_prefix(self.pipeline_version)), (previous, prefix)):
+                    for member in group.committed_files():
+                        path = self._bucket._member(f"{root}/{member.path}")
+                        with storage_call("register"):
+                            if not path.is_file() or file_digest(path) != (member.size, member.crc32c):
+                                raise SnapshotConflict("Registered content changed", phase="register")
             if previous.pending_operation or not previous.committed:
                 raise OperationIncomplete('Snapshot has an unfinished operation', phase='register')
             for name, step in previous.steps.items():

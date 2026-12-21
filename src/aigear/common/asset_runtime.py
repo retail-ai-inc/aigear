@@ -21,7 +21,7 @@ def training_bucket(config, pipeline_version, *, readonly=False):
     if settings.on:
         return RealGCS(config.gcp.gcp_project_id, name)
     backend = LocalBucketReader if readonly else LocalGCSMock
-    return backend(config.gcp.gcp_project_id, local_asset_roots(Path.cwd(), name, pipeline_version).bucket)
+    return backend(config.gcp.gcp_project_id, local_asset_roots(Path.cwd(), name, pipeline_version))
 
 
 def seal_run(bucket, manifest):

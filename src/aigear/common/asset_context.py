@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -189,7 +189,8 @@ class RunOwnership:
         context = AssetContext(self, run_id, owner_token, step, attempt, worker)
         token = _active.set(context)
         try:
-            yield context
+            with context.resources:
+                yield context
         finally:
             _active.reset(token)
 
@@ -298,6 +299,7 @@ class AssetContext:
     def __init__(self, ownership, run_id, owner, step, attempt, worker):
         self.ownership, self.run_id, self.owner = ownership, run_id, owner
         self.step, self.attempt, self.worker = step, attempt, worker
+        self.resources = ExitStack()
 
     def current(self):
         if _active.get() is not self:
