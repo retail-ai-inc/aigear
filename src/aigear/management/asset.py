@@ -1,10 +1,11 @@
 from pathlib import Path
 from typing import Literal, Generic, TypeVar, overload
-from contextlib import nullcontext
+from contextlib import nullcontext, contextmanager
 from dataclasses import dataclass
 from datetime import datetime
 from enum import StrEnum
 from tempfile import TemporaryDirectory
+from threading import local
 from aigear.management.assets import Assets
 from aigear.management.asset_paths import ARTIFACT_CATEGORIES, category_segment
 from aigear.management.asset_errors import InvalidAssetTypeError, InvalidAssetPath, AssetNotFoundError, MissingArtifact
@@ -25,7 +26,7 @@ class _FileIO:
 
     @property
     def _local(self):
-        return isinstance(self.bucket_client, LocalGCSMock) and self.bucket_client.managed
+        return isinstance(self._client_io, LocalGCSMock) and self._client_io.managed
 
     def _path(self, name):
         if not isinstance(name, str):
@@ -37,7 +38,7 @@ class _FileIO:
     def _context(self, required=True):
         context = active_context(required=required)
         if context is not None:
-            left, right = context.ownership.bucket, self.bucket_client
+            left, right = context.ownership.bucket, self._client_io
             if (context.ownership.pipeline_version != self.pipeline_version or type(left) is not type(right)
                     or str(left.bucket_name) != str(right.bucket_name)):
                 raise ExecutionConflict("Asset client belongs to another workspace", phase="context")
@@ -46,7 +47,7 @@ class _FileIO:
     def _source(self, file_name):
         context = self._context(required=False)
         if context is None:
-            manifest, _ = RunOwnership(self.bucket_client, self.pipeline_version).read()
+            manifest, _ = RunOwnership(self._client_io, self.pipeline_version).read()
         else:
             manifest, _ = context.current()
         if manifest.pending_operation:
@@ -60,7 +61,7 @@ class _FileIO:
         name, step = found[0]
         if context and name == context.step:
             raise InvalidArtifact("A step cannot consume its own production", phase="download")
-        valid_step(manifest, name, self.bucket_client, workspace_prefix(self.pipeline_version))
+        valid_step(manifest, name, self._client_io, workspace_prefix(self.pipeline_version))
         output = next(o for o in step.outputs if o.path == path)
         source = ManagedInput(run_id=step.producer_run_id, step_name=name, step_revision=step.producer_step_revision,
                               artifact=path, observed_object=ObjectVersion(key=self.get_bucket_blob(file_name), generation=output.generation))
@@ -74,29 +75,30 @@ class _FileIO:
                 manifest.pending_step.inputs.append(source)
                 context.ownership._write(manifest, generation, "input")
 
+    def _read_guard(self):
+        return RunOwnership(self._client_io, self.pipeline_version).external_read()
+
     def download(self, file_name: str) -> Path:
         if self._context(required=False) is not None:
             return self._download(file_name)
-        ownership = RunOwnership(self.bucket_client, self.pipeline_version)
-        with ownership.external_read():
+        with self._read_guard():
             return self._download(file_name)
 
     def _download(self, file_name: str) -> Path:
         output, source, context = self._source(file_name)
         key = source.observed_object.key
         if self._local:
-            target = self.bucket_client._member(key)
+            target = self._client_io._member(key)
             if not target.is_file():
                 raise IntegrityError("Local artifact missing", phase="download")
             with storage_call("download"):
                 if file_digest(target) != (output.size, output.crc32c):
                     raise IntegrityError("Local file changed", phase="download")
         else:
-            target = self.get_local_path(file_name)
-            self.bucket_client.download(key, target, generation=output.generation)
-            if file_digest(target) != (output.size, output.crc32c):
-                target.unlink(missing_ok=True)
-                raise IntegrityError("Downloaded file changed", phase="download")
+            target = self._working_path(self._path(file_name), context)
+            self._client_io.download(key, target, generation=output.generation)
+            # The backend validates the pinned generation, size and CRC before
+            # replacement. _source checks it against the manifest again below.
         confirmed, confirmed_source, _ = self._source(file_name)
         if (confirmed, confirmed_source) != (output, source):
             raise InvalidArtifact("Artifact changed while reading", phase="download")
@@ -106,8 +108,8 @@ class _FileIO:
     def _address(self, name):
         key = self.get_bucket_blob(name)
         if self._local:
-            return str(self.bucket_client._member(key))
-        return f"gs://{self.bucket_client.bucket_name}/{key}"
+            return str(self._client_io._member(key))
+        return f"gs://{self._client_io.bucket_name}/{key}"
 
     def _upload(self, file_name: str) -> str:
         context = self._context()
@@ -115,9 +117,9 @@ class _FileIO:
         member = self._path(file_name)
         manifest, _ = context.current()
         intent = next((w for w in manifest.pending_step.writes if w.path == member), None)
-        if intent is None or not self._local:
+        if intent is None:
             intent = prepare_write(context, member)
-        meta = self.bucket_client.upload(path, self.get_bucket_blob(file_name),
+        meta = self._client_io.upload(path, self.get_bucket_blob(file_name),
             if_generation_match=intent.expected_generation, metadata={"aigear_write_id": intent.write_id})
         finish_write(context, intent, meta)
         return self._address(file_name)
@@ -127,7 +129,7 @@ class _FileIO:
         output, source, _ = self._source(source_file_name)
         self._record(context, source)
         intent = prepare_write(context, self._path(destination_file_name))
-        meta = self.bucket_client.copy_blob(source.observed_object.key, self.get_bucket_blob(destination_file_name),
+        meta = self._client_io.copy_blob(source.observed_object.key, self.get_bucket_blob(destination_file_name),
             source_generation=output.generation, if_generation_match=intent.expected_generation,
             metadata={"aigear_write_id": intent.write_id})
         if (meta.size, meta.crc32c) != (output.size, output.crc32c):
@@ -139,26 +141,38 @@ class _FileIO:
         path = self._path(local_file_name)
         context = self._context(required=False)
         if self._local:
-            target = self.bucket_client._member(self.get_bucket_blob(local_file_name))
+            target = self._client_io._member(self.get_bucket_blob(local_file_name))
             if context:
                 manifest, _ = context.current()
                 pending = manifest.pending_step
                 if not any(w.path == path for w in pending.writes):
-                    if target.exists() and not any(o.path == path for o in pending.outputs):
+                    previous = next((o for o in pending.outputs if o.path == path), None)
+                    if previous:
+                        self._client_io._verify_file(self.get_bucket_blob(local_file_name), previous)
+                    elif target.exists():
                         if any(o.path == path for step in manifest.steps.values() for o in step.outputs):
                             raise InvalidAssetPath("Output already owned by another producer")
                         raise ExecutionConflict("Unmanaged local destination", phase="write")
                     intent = prepare_write(context, path)
-                    self.bucket_client._reserve(self.get_bucket_blob(local_file_name), intent.write_id)
+                    self._client_io._reserve(self.get_bucket_blob(local_file_name), intent.write_id)
         else:
-            session = getattr(self, "manager", self)
-            worker = context.worker if context else None
-            if session._work is None or getattr(session, "_worker", None) != worker:
-                session._worker = worker
-                session._work = TemporaryDirectory(prefix="aigear-")
-                if context:
-                    context.resources.callback(session._work.cleanup)
-            target = resolve_under(Path(session._work.name), path)
+            if context:
+                manifest, _ = context.current()
+                if not any(w.path == path for w in manifest.pending_step.writes):
+                    prepare_write(context, path)
+            return self._working_path(path, context)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        return target
+
+    def _working_path(self, path, context):
+        session = getattr(self, "manager", self)
+        worker = context.worker if context else None
+        if session._work is None or getattr(session, "_worker", None) != worker:
+            session._worker = worker
+            session._work = TemporaryDirectory(prefix="aigear-")
+            if context:
+                context.resources.callback(session._work.cleanup)
+        target = resolve_under(Path(session._work.name), path)
         target.parent.mkdir(parents=True, exist_ok=True)
         return target
 
@@ -167,6 +181,10 @@ class _FileIO:
 
 
 class AssetManagement(_FileIO):
+    @property
+    def _client_io(self):
+        return self.bucket_client
+
     @classmethod
     def from_config(cls, pipeline_version: str, data_type: Literal["dataset", "feature", "training"]):
         """Use the same training bucket and storage mode as the pipeline runtime."""
@@ -237,6 +255,7 @@ class AssetManager(Assets, Generic[T]):
         self._values = frozenset(category_segment(m.value) for m in members.values())
         if not members or len(members) != len(self._values):
             raise InvalidAssetTypeError("Expected a nonempty enum without aliases")
+        self._reader = local()
         self._enum = asset_type_enum
         self._work = None
         super().__init__(pipeline_version, **kwargs)
@@ -276,6 +295,21 @@ class AssetManager(Assets, Generic[T]):
     def switch(self, asset_type: T | str = _UNSET, *, data_type=_UNSET) -> "AssetScope[T]":
         return AssetScope(self, _argument(asset_type, data_type))
 
+    @contextmanager
+    def read_session(self):
+        """Protect the whole load, including deserialization, from managed writers."""
+        if active_context(required=False) is not None:
+            raise ExecutionConflict("Group reads require an external reader", phase="read")
+        if getattr(self._reader, "active", False):
+            yield self
+            return
+        with self._ownership().external_read():
+            self._reader.active = True
+            try:
+                yield self
+            finally:
+                self._reader.active = False
+
     def close(self):
         if self._work:
             self._work.cleanup()
@@ -304,7 +338,7 @@ class AssetScope(_FileIO, Generic[T]):
         return self.manager.pipeline_version
 
     @property
-    def bucket_client(self):
+    def _client_io(self):
         return self.manager._bucket
 
     def upload(self, file_name: str) -> str:
@@ -312,6 +346,9 @@ class AssetScope(_FileIO, Generic[T]):
 
     def copy_blob(self, source_file_name: str, destination_file_name: str) -> str:
         return self._copy(source_file_name, destination_file_name)
+
+    def _read_guard(self):
+        return self.manager.read_session()
 
     def _query(self, name=None):
         prefix = self.data_type + "/"
@@ -323,13 +360,14 @@ class AssetScope(_FileIO, Generic[T]):
             if not reader._database.exists():
                 return {}
         context = self._context(required=False)
-        owner = RunOwnership(self.bucket_client, self.pipeline_version)
-        with nullcontext() if context else owner.external_read():
+        owner = RunOwnership(self._client_io, self.pipeline_version)
+        with nullcontext() if context else self._read_guard():
             manifest, _ = context.current() if context else owner.read()
             found = {}
             for producer, step in manifest.steps.items():
                 if step.status != "succeeded" or (context and producer == context.step):
                     continue
+                checked = False
                 for obj in step.outputs:
                     if not obj.path.startswith(prefix) or (wanted and wanted != obj.path):
                         continue
@@ -337,14 +375,13 @@ class AssetScope(_FileIO, Generic[T]):
                     if relative in found:
                         raise InvalidArtifact("Ambiguous producer", phase="query")
                     try:
-                        valid_step(manifest, producer, self.bucket_client, workspace_prefix(self.pipeline_version))
+                        if not checked:
+                            valid_step(manifest, producer, self._client_io, workspace_prefix(self.pipeline_version))
+                            checked = True
                     except InvalidArtifact as exc:
                         raise IntegrityError("Committed artifact is invalid", phase="query", cause=exc) from exc
                     if not self.manager.bucket_on:
-                        path = self.bucket_client._member(self.get_bucket_blob(relative))
-                        with storage_call("query"):
-                            if not path.is_file() or file_digest(path) != (obj.size, obj.crc32c):
-                                raise IntegrityError("Local artifact changed", phase="query")
+                        self._client_io._check_query(self.get_bucket_blob(relative), obj)
                     found[relative] = AssetMetadata(relative, obj.size, obj.crc32c,
                                                    obj.generation if self.manager.bucket_on else None, step.completed_at)
             return found
