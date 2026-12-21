@@ -13,12 +13,14 @@ from aigear.management.release import read_release
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False, release_bucket_name='release')
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
     def publish(version, *, valid=True):
         with workflow_step('v1', 'training', config):
             feature.get_local_path('scaler.json').write_bytes(json.dumps({'version': version}).encode()); feature.upload('scaler.json')

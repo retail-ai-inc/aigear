@@ -13,12 +13,14 @@ from aigear.management.asset_errors import ExecutionConflict, OperationIncomplet
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False)
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
     with workflow_step('v1', 'features', config):
         feature.get_local_path('x').write_bytes(b'original-feature'); feature.upload('x')
     with workflow_step('v1', 'training', config):
@@ -202,13 +204,15 @@ def test_running_restore_each_commit_and_cleanup_stage_resumes(project, monkeypa
 
 @pytest.mark.parametrize('source_name,current_name', [('x', 'x/part'), ('x/part', 'x')])
 def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monkeypatch, source_name, current_name):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     from aigear.management.manifest import ArtifactObject
     from aigear.common.schema.bucket_schema import ObjectNotFound
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False)
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
     snapshots = []
     for content in [b'original', b'newer']:
         with workflow_step('v1', 'features', config):
@@ -230,7 +234,7 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
 
 def test_pending_publish_after_running_restore_keeps_asset_queries_working(project, monkeypatch):
     config, feature, model, _, original, newer = project
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False,
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True,
                     release_bucket_name='release')
     assets.restore(original.run_id, target='running')
     with pytest.raises(SnapshotNotFound):

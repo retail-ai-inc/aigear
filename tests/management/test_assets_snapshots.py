@@ -15,11 +15,13 @@ from aigear.management.manifest import SnapshotManifest
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False)
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
     return config, manager, assets
 
 
@@ -62,7 +64,7 @@ def test_register_last_completed_run_is_sealed_idempotent_and_read_only_queries(
 
 def test_cloud_run_registers_only_after_complete_success(project, monkeypatch):
     config, feature, assets = project
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
     ownership = RunOwnership(feature.bucket_client, 'v1')
     run = ownership.acquire('cloud-run', datetime.now(timezone.utc))
     steps = ["preprocessing", "save_features", "training", "save_model"]

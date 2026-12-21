@@ -15,12 +15,14 @@ from aigear.management.manifest import ReleaseManifest
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False, release_bucket_name='release')
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
+    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
     return config, feature, model, assets
 
 
@@ -298,8 +300,8 @@ def test_training_extra_mapping_collision_is_rejected_before_release_io(project)
 def test_target_cas_conflict_releases_only_this_publishers_workspace(project, monkeypatch):
     from aigear.management.release import ReleaseManager
     produce(project, b'one'); config, _, model, first = project
-    second_model = AssetManagement('v2', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    second = Assets('v2', project_id='project', bucket_name='train', bucket_on=False, release_bucket_name='release')
+    second_model = AssetManagement('v2', 'training', project_id='project', bucket_name='train', bucket_on=True)
+    second = Assets('v2', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
     with workflow_step('v2', 'training', config):
         second_model.get_local_path('model.pkl').write_bytes(b'other-pipeline'); second_model.upload('model.pkl')
     original = ReleaseManager._reserve
@@ -381,7 +383,7 @@ def test_pending_outputs_block_publication_and_publication_does_not_register(pro
 
 def test_same_bucket_release_rejects_reserved_or_legacy_object_conflicts(project):
     produce(project, b'one'); config, feature, model, _ = project
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False, release_bucket_name='train')
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='train')
     for path in ['running/v1', 'assets/model', 'trash/model', 'backup/model']:
         with pytest.raises(ValueError): assets.publish(path=path)
     assets._bucket.write_bytes('legacy/training/model', b'legacy')
