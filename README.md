@@ -171,6 +171,23 @@ aigear-scheduler --status --version v1
 
 > See `aigear-scheduler --help` or the [CLI Reference](docs/cli-reference.md#aigear-scheduler) for all available commands.
 
+### Use the pipeline's storage settings
+
+```python
+from aigear import AssetManager, AssetType
+
+with AssetManager.from_config("v1") as assets:
+    models = assets.switch(AssetType.TRAINING)
+    print(models.list_files())
+```
+
+The factory uses the runtime's project and training bucket. Set
+`aigear.gcp.bucket.on` in `env.json` to `false` for local storage or `true`
+for GCS. Both modes require `train_bucket.bucket_name`. Mount the entire
+`asset/` directory across containers, including its hidden SQLite metadata.
+See the [asset upgrade guide](docs/asset-management-upgrade.md) for explicit
+backups, historical `feature/` data and release compatibility.
+
 ---
 
 > For a complete end-to-end walkthrough — from writing pipeline code and building images to deploying a gRPC model service on Kubernetes — see the **[Tutorial](docs/tutorial.md)**.
