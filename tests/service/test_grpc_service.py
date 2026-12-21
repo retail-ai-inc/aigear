@@ -12,6 +12,22 @@ from aigear.service.grpc.protos import grpc_pb2
 service = importlib.import_module("aigear.service.grpc.grpc_service")
 
 
+def test_sigterm_exits_server_wait(monkeypatch):
+    from signal import SIGTERM
+
+    features = service.grpc_features
+    shutdown = Mock()
+    server = Mock()
+    install = Mock(return_value="previous")
+    monkeypatch.setattr(features, "Event", lambda: shutdown)
+    monkeypatch.setattr(features.signal, "signal", install)
+    shutdown.wait.side_effect = lambda: install.call_args.args[1](SIGTERM, None)
+    features.wait_until_closed(server)
+    shutdown.set.assert_called_once()
+    install.assert_called_with(SIGTERM, "previous")
+    server.stop.assert_called_once_with(grace=None)
+
+
 def test_predict_converts_protobuf_request_and_response():
     model = Mock()
     model.predict.return_value = [1, 0]

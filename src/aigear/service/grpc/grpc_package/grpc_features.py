@@ -1,4 +1,4 @@
-import time
+from threading import Event
 import signal
 from contextlib import contextmanager
 from typing import Any
@@ -10,17 +10,19 @@ def wait_until_closed(server: Any) -> None:
     Wait indefinitely until receiving a signal to shut down the service.
     """
 
-    # SIGTERM info
+    shutdown = Event()
+
     def sigterm_handler(signum, frame):
-        server.stop(grace=None)
+        shutdown.set()
 
-    signal.signal(signal.SIGTERM, sigterm_handler)
-
+    previous = signal.signal(signal.SIGTERM, sigterm_handler)
     try:
-        while True:
-            time.sleep(60 * 60)
+        shutdown.wait()
     except KeyboardInterrupt:
-        sigterm_handler(signal.SIGTERM, None)
+        pass
+    finally:
+        signal.signal(signal.SIGTERM, previous)
+        server.stop(grace=None)
 
 
 @contextmanager
