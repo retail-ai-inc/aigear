@@ -72,7 +72,8 @@ def storage_call(phase):
         else:
             kind = StorageError
         # Do not log SDK exception strings, which can contain signed URLs.
-        logger.warning("Storage operation failed", extra={"phase": phase, "result": kind.__name__})
+        log = logger.debug if kind is ObjectNotFound else logger.warning
+        log("Storage operation failed", extra={"phase": phase, "result": kind.__name__})
         raise kind("Storage operation failed: " + phase, phase=phase, cause=exc) from exc
 
 
