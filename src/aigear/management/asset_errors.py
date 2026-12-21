@@ -30,6 +30,18 @@ class AssetError(Exception):
             self.__cause__ = cause
 
 
+class AssetNotFoundError(AssetError, FileNotFoundError):
+    pass
+
+
+class AssetPermissionError(AssetError, PermissionError):
+    pass
+
+
+class InvalidAssetTypeError(AssetError, ValueError):
+    pass
+
+
 class InvalidAssetPath(AssetError, ValueError):
     """An identifier or path cannot safely name a managed object."""
 
@@ -40,6 +52,10 @@ class ExecutionConflict(AssetError):
 
 class InvalidArtifact(AssetError):
     """An artifact is not eligible for reading, registration or publication."""
+
+
+class MissingArtifact(InvalidArtifact, AssetNotFoundError):
+    """A requested file has no committed producer."""
 
 
 class IntegrityError(AssetError):
@@ -54,7 +70,7 @@ class OperationIncomplete(AssetError):
     """A durable operation requires reconciliation before further mutation."""
 
 
-class SnapshotNotFound(AssetError):
+class SnapshotNotFound(AssetNotFoundError):
     """No snapshot with the requested version and run identity exists."""
 
 

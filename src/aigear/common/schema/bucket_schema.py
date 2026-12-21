@@ -10,14 +10,14 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
 
-from aigear.management.asset_errors import AssetError
+from aigear.management.asset_errors import AssetError, AssetNotFoundError, AssetPermissionError
 
 
 class StorageError(AssetError):
     """Storage failure with phase and original cause."""
 
 
-class ObjectNotFound(StorageError, FileNotFoundError):
+class ObjectNotFound(StorageError, AssetNotFoundError):
     pass
 
 
@@ -29,7 +29,7 @@ class PreconditionFailed(StorageError):
     pass
 
 
-class StoragePermissionDenied(StorageError, PermissionError):
+class StoragePermissionDenied(StorageError, AssetPermissionError):
     pass
 
 

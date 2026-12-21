@@ -7,6 +7,7 @@ nonnegative counters and must never be used as production identities.
 from __future__ import annotations
 
 from datetime import datetime
+from enum import StrEnum
 from typing import Annotated, Dict, List, Literal, Optional, Union
 
 from pydantic import (
@@ -474,7 +475,22 @@ for _model in (PendingOperation, Manifest, WorkspaceManifest, SnapshotManifest, 
     _model.model_rebuild()
 
 
-class SnapshotInfo(Contract):
+class AssetActionStatus(StrEnum):
+    COMPLETED = "completed"
+    SKIPPED = "skipped"
+
+
+class ActionResult(Contract):
+    @property
+    def status(self):
+        return AssetActionStatus.COMPLETED
+
+    @property
+    def reason(self):
+        return None
+
+
+class SnapshotInfo(ActionResult):
     pipeline_version: Identifier
     run_id: Identifier
     location: Literal["assets", "trash"]
@@ -505,7 +521,7 @@ class RetirementItem(Contract):
     operation_id: Optional[Text] = None
 
 
-class RetirementResult(Contract):
+class RetirementResult(ActionResult):
     keep_latest: PositiveInt
     dry_run: bool = Field(strict=True)
     retained: List[RetirementItem] = Field(default_factory=list)
@@ -520,7 +536,7 @@ class RetirementResult(Contract):
         return self
 
 
-class RestoreResult(Contract):
+class RestoreResult(ActionResult):
     pipeline_version: Identifier
     run_id: Identifier
     target: Literal["running", "assets"]
@@ -529,7 +545,7 @@ class RestoreResult(Contract):
     operation_id: Text
 
 
-class ReleaseInfo(Contract):
+class ReleaseInfo(ActionResult):
     release_uri: Text
     backup_uri: Optional[Text] = None
     source_pipeline_version: Identifier
