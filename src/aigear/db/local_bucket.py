@@ -33,9 +33,33 @@ class _Transaction:
         self.committed = False
         self.projections = {}
         self.journals = []
+        self.managed_journals = []
 
     def execute(self, *args):
         return self.connection.execute(*args)
+
+    def install(self, name, source, size, checksum):
+        """Journal a new file before exposing it outside the private directory."""
+        target = self.client._member(name)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        if target.exists():
+            raise IntegrityError("Refusing to replace a local file", phase="copy")
+        journal = self.client._state / (uuid.uuid4().hex + ".install")
+        temp = journal.with_suffix(".part")
+        record = dict(name=name, size=size, checksum=checksum)
+        atomic_file(journal, json.dumps(record).encode())
+        self.managed_journals.append(journal)
+        with source.open("rb") as src, temp.open("xb") as dst:
+            shutil.copyfileobj(src, dst, length=4 * 1024 * 1024)
+            dst.flush()
+            os.fsync(dst.fileno())
+        if file_digest(temp) != (size, checksum):
+            raise IntegrityError("Copy checksum differs", phase="copy")
+        record["inode"] = temp.stat().st_ino
+        atomic_file(journal, json.dumps(record).encode())
+        if target.exists():
+            raise IntegrityError("Destination appeared during copy", phase="copy")
+        os.rename(temp, target)
 
     def project(self, name, previous, row):
         journal = self.client._state / (uuid.uuid4().hex + ".pending.json")
@@ -57,8 +81,20 @@ def _transactions(*clients):
                 connection.execute("BEGIN IMMEDIATE")
                 transaction = _Transaction(connection, unique[key])
                 transactions[key] = transaction
-                if not unique[key].readonly and not unique[key].managed:
-                    unique[key]._recover(transaction)
+                if not unique[key].readonly:
+                    if unique[key].managed:
+                        while True:
+                            unique[key]._recover_managed(transaction)
+                            if not transaction.managed_journals:
+                                break
+                            # Persist recovery even when the following lookup raises.
+                            connection.commit()
+                            for journal in transaction.managed_journals:
+                                journal.unlink(missing_ok=True)
+                            transaction.managed_journals.clear()
+                            connection.execute("BEGIN IMMEDIATE")
+                    else:
+                        unique[key]._recover(transaction)
             yield transactions
             # Commit the changed destination before releasing the read-only
             # source lock. Otherwise a source writer could enter between them.
@@ -74,6 +110,10 @@ def _transactions(*clients):
                     for name, previous in transaction.projections.items():
                         transaction.client._project(name, previous)
                     transaction.connection.rollback()
+                    if transaction.managed_journals:
+                        transaction.connection.execute("BEGIN IMMEDIATE")
+                        transaction.client._recover_managed(transaction)
+                        transaction.connection.commit()
                     for path in transaction.created:
                         try:
                             path.unlink(missing_ok=True)
@@ -84,7 +124,7 @@ def _transactions(*clients):
             raise
         else:
             for transaction in transactions.values():
-                for path in transaction.obsolete + transaction.journals:
+                for path in transaction.obsolete + transaction.journals + transaction.managed_journals:
                     # A failed cleanup is harmless: this payload is unreachable.
                     try:
                         path.unlink(missing_ok=True)
@@ -180,6 +220,31 @@ class LocalGCSMock(BucketABC):
                 if not tx.execute("SELECT 1 FROM objects WHERE name=?", (name,)).fetchone():
                     self._member(name).unlink(missing_ok=True)
 
+    @staticmethod
+    def _signature(target):
+        stat = target.stat()
+        return json.dumps([stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns])
+
+    def _check_query(self, name, meta):
+        # POSIX ctime changes even if a writer resets mtime. Windows ctime
+        # denotes creation time, so retain the checksum fallback there.
+        with storage_call("query"):
+            target = self._member(name)
+            if not target.is_file():
+                raise IntegrityError("Local artifact missing", phase="query")
+            if os.name == "posix":
+                with closing(self._connect()) as db:
+                    row = self._row(db, name)
+                    if row["generation"] == meta.generation and row["payload"] == self._signature(target):
+                        return
+            self._verify_file(name, meta)
+
+    def _verify_file(self, name, meta):
+        target = self._member(name)
+        with storage_call("verify"):
+            if not target.is_file() or file_digest(target) != (meta.size, meta.crc32c):
+                raise IntegrityError("Local file differs from its registered version", phase="verify")
+
     def _member(self, name):
         return local_member(self._root, name) if self.managed else resolve_under(self._root, name)
 
@@ -216,6 +281,37 @@ class LocalGCSMock(BucketABC):
                 if target.is_dir():
                     target.rmdir()  # Never remove untracked files to make room.
                 atomic_file(target, data)
+
+    def _recover_managed(self, tx):
+        # BEGIN IMMEDIATE serializes recovery with the original writer. A committed
+        # row wins. A rolled-back install may remove only its own verified file.
+        for journal in self._state.glob("*.install"):
+            try:
+                record = json.loads(journal.read_bytes())
+            except FileNotFoundError:
+                continue
+            name = record["name"]
+            target = self._member(name)
+            temp = journal.with_suffix(".part")
+            if not tx.execute("SELECT 1 FROM objects WHERE name=?", (name,)).fetchone():
+                if not temp.exists() and target.exists():
+                    if (not record.get("inode") or target.stat().st_ino != record["inode"]
+                            or file_digest(target) != (record["size"], record["checksum"])):
+                        raise IntegrityError("Interrupted copy target changed", phase="recover")
+                    target.unlink()
+            temp.unlink(missing_ok=True)
+            journal.unlink(missing_ok=True)
+        for journal in self._state.glob("*.delete"):
+            try:
+                name, generation = json.loads(journal.read_bytes())
+            except FileNotFoundError:
+                continue
+            if not self._member(name).exists():
+                tx.execute("DELETE FROM objects WHERE name=? AND generation=?", (name, generation))
+                # Keep the journal through commit so another crash is recoverable.
+                tx.managed_journals.append(journal)
+            else:
+                journal.unlink(missing_ok=True)
 
     def _recover(self, transaction):
         for journal in sorted(self._state.glob("*.pending.json")):
@@ -266,6 +362,8 @@ class LocalGCSMock(BucketABC):
             else:
                 target = self._member(name)
                 payload = ""
+                if row is not None and data != target:
+                    self._verify_file(name, self._metadata(row))
                 if data == target:
                     write_id = (metadata or {}).get("aigear_write_id")
                     if not transaction.execute("DELETE FROM reservations WHERE name=? AND write_id=?",
@@ -276,13 +374,13 @@ class LocalGCSMock(BucketABC):
                 if isinstance(data, Path):
                     size, checksum = file_digest(data)
                     if target != data:
-                        with verified_target(target, size, checksum) as temp:
-                            shutil.copyfile(data, temp)
+                        transaction.install(name, data, size, checksum)
                 else:
                     size, checksum = len(data), crc32c(data)
                     atomic_file(target, data)
-                if row is None and data != target:
+                if row is None and isinstance(data, bytes):
                     transaction.created.append(target)
+                payload = self._signature(target)
             transaction.execute("UPDATE bucket SET sequence=sequence+1 WHERE id=1")
             generation = str(transaction.execute("SELECT sequence FROM bucket").fetchone()[0])
             transaction.execute("INSERT OR REPLACE INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -365,10 +463,15 @@ class LocalGCSMock(BucketABC):
             transaction = transactions[str(self._database)]
             row = self._row(transaction, name)
             check_version(row["generation"], condition)
+            if self.managed and not isinstance(row["payload"], bytes):
+                self._verify_file(name, self._metadata(row))
             transaction.execute("DELETE FROM objects WHERE name=?", (name,))
             if self.managed:
                 if not isinstance(row["payload"], bytes):
-                    self._member(name).unlink(missing_ok=True)
+                    journal = self._state / (uuid.uuid4().hex + ".delete")
+                    atomic_file(journal, json.dumps([name, condition]).encode())
+                    transaction.managed_journals.append(journal)
+                    self._member(name).unlink()
                 return
             transaction.project(name, row, None)
             transaction.obsolete.append(self._state / row["payload"])

@@ -144,6 +144,10 @@ def test_local_corruption_rejected_and_generation_change_rejects(project):
     from aigear.management.asset_errors import IntegrityError
     with pytest.raises(IntegrityError):
         m['feature'].download('x')
+    with pytest.raises(IntegrityError):
+        m['feature'].bucket_client.write_bytes('running/v1/feature/x', b'changed')
+    assert target.read_bytes() == b'corrupt'
+    target.write_bytes(b'data')
     m['feature'].bucket_client.write_bytes('running/v1/feature/x', b'changed')
     with pytest.raises(InvalidArtifact):
         m['feature'].download('x')
