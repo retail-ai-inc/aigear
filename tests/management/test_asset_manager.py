@@ -58,7 +58,7 @@ def test_switch_is_pure(config, tmp_path):
 def test_local_space_and_provenance(config, tmp_path):
     manager = AssetManager.from_config("v1", asset_type_enum=Custom)
     scopes = [manager.switch(k) for k in Custom]
-    assert scopes[0].bucket_client is scopes[1].bucket_client
+    assert scopes[0].manager._bucket is scopes[1].manager._bucket
     for i in range(10):
         with workflow_step("v1", "transform", config):
             for j, scope in enumerate(scopes):
@@ -97,7 +97,7 @@ def test_cloud_streams_each_time_and_releases_group(config, monkeypatch):
             path.write_bytes(b"model")
             assert scope.upload("x") == "gs://train/running/v1/training/x"
         assert not path.exists()
-        client = scope.bucket_client
+        client = scope.manager._bucket
         original = client.download
         calls = []
 
@@ -117,7 +117,7 @@ def test_cloud_streams_each_time_and_releases_group(config, monkeypatch):
     assert not path.exists()
 
 
-def test_legacy_contracts_and_offline_import(config, tmp_path):
+def test_legacy_contracts_and_offline_import(config, tmp_path, monkeypatch):
     import json
     from pathlib import Path
     from aigear.db.bucket import LocalGCSMock
@@ -142,14 +142,24 @@ def test_legacy_contracts_and_offline_import(config, tmp_path):
             with old._connect() as db:
                 db.execute("UPDATE objects SET generation=? WHERE name=?", (obj.generation, name))
         old.write_json(key, sample)
-    with pytest.warns(UserWarning):
-        assert migrate_local_assets("train", "v1") == 2
-        assets = AssetManager.from_config("v1", asset_type_enum=Custom)
-        assert len(assets.list()) == 2
-        assert assets.switch("feature").download("nested/feature.bin").read_bytes() == b"\x02"
-        assert not assets.switch("features").exists("nested/feature.bin")
-        with pytest.raises(SnapshotConflict):
+    from aigear.db.local_bucket import _Transaction
+    install = _Transaction.install
+
+    def interrupt(tx, *args):
+        install(tx, *args)
+        raise OSError("interrupted migration")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(_Transaction, "install", interrupt)
+        with pytest.warns(UserWarning), pytest.raises(OSError, match="interrupted migration"):
             migrate_local_assets("train", "v1")
+    assert migrate_local_assets("train", "v1") == 2
+    assets = AssetManager.from_config("v1", asset_type_enum=Custom)
+    assert len(assets.list()) == 2
+    assert assets.switch("feature").download("nested/feature.bin").read_bytes() == b"\x02"
+    assert not assets.switch("features").exists("nested/feature.bin")
+    with pytest.raises(SnapshotConflict):
+        migrate_local_assets("train", "v1")
 
 
 def test_failed_registration_preserves_prior_backup(config, monkeypatch):
@@ -232,7 +242,7 @@ def test_query_permission_is_not_absence(config, monkeypatch):
     service = GCSService(monkeypatch)
     config.gcp.bucket.on = True
     scope = AssetManager.from_config("v1").switch("features")
-    client = scope.bucket_client
+    client = scope.manager._bucket
 
     def forbidden(*args, **kwargs):
         raise Forbidden("denied")
@@ -241,3 +251,149 @@ def test_query_permission_is_not_absence(config, monkeypatch):
     with pytest.raises(AssetPermissionError) as failure:
         scope.exists("x")
     assert isinstance(failure.value.__cause__, Forbidden)
+
+
+@pytest.mark.parametrize("case", ["changed", "omitted", "replaced"])
+def test_local_commit_fences(config, case):
+    from aigear.management.asset_errors import OperationIncomplete
+    scope = AssetManager.from_config("v1").switch("training")
+    with pytest.raises(OperationIncomplete if case == "omitted" else IntegrityError):
+        with workflow_step("v1", "fit", config):
+            path = scope.get_local_path("model")
+            path.write_bytes(b"one")
+            scope.upload("model")
+            if case == "changed":
+                path.write_bytes(b"two")
+            if case == "omitted":
+                scope.get_local_path("extra").write_bytes(b"missing upload")
+        if case == "replaced":
+            path.write_bytes(b"external")
+            with workflow_step("v1", "fit", config):
+                pass
+    if case == "replaced":
+        assert path.read_bytes() == b"external"
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_group_read_and_missing_upload(config, monkeypatch, cloud):
+    from aigear.management.asset_errors import ExecutionConflict, OperationIncomplete
+    if cloud:
+        GCSService(monkeypatch)
+        config.gcp.bucket.on = True
+    manager = AssetManager.from_config("v1")
+    scope = manager.switch("features")
+    with pytest.raises(OperationIncomplete):
+        with workflow_step("v1", "fit", config):
+            scope.get_local_path("a").write_bytes(b"not uploaded")
+    with workflow_step("v1", "fit", config):
+        for name in ("a", "b"):
+            scope.get_local_path(name).write_bytes(b"ok")
+            scope.upload(name)
+    with manager.read_session():
+        assert scope.download("a").read_bytes() == b"ok"
+        with pytest.raises(ExecutionConflict):
+            with workflow_step("v1", "fit", config):
+                pytest.fail("writer entered during group read")
+        assert scope.download("b").read_bytes() == b"ok"
+    with workflow_step("v1", "other", config):
+        pass
+
+
+@pytest.mark.parametrize("operation", ["install", "delete"])
+def test_process_exit_before_sqlite_commit(config, tmp_path, operation):
+    import subprocess
+    import sys
+    from aigear.common.schema.bucket_schema import ObjectNotFound
+
+    manager = AssetManager.from_config("v1")
+    scope = manager.switch("training")
+    with workflow_step("v1", "fit", config):
+        scope.get_local_path("model").write_bytes(b"payload")
+        scope.upload("model")
+    script = """
+import os, sys
+from pathlib import Path
+from aigear import AssetManager
+from aigear.db.local_bucket import _Transaction
+
+manager = AssetManager("v1", bucket_name="train", bucket_on=False)
+if sys.argv[1] == "install":
+    install = _Transaction.install
+    def interrupted(self, *args):
+        install(self, *args)
+        os._exit(42)
+    _Transaction.install = interrupted
+    manager.register()
+else:
+    client = manager._bucket
+    name = "running/v1/training/model"
+    unlink = Path.unlink
+    def interrupted(self, *args, **kwargs):
+        unlink(self, *args, **kwargs)
+        if self.name == "model":
+            os._exit(42)
+    Path.unlink = interrupted
+    client.delete(name, if_generation_match=client.get_metadata(name).generation)
+"""
+    result = subprocess.run([sys.executable, "-c", script, operation], cwd=tmp_path, timeout=40)
+    assert result.returncode == 42
+    if operation == "install":
+        assert manager.register().committed
+        assert len(manager.list()) == 1
+    else:
+        with pytest.raises(ObjectNotFound):
+            manager._bucket.get_metadata("running/v1/training/model")
+    assert not list(manager._bucket._state.glob("*.install"))
+    assert not list(manager._bucket._state.glob("*.delete"))
+
+
+def test_list_validates_each_producer_once(config, monkeypatch):
+    GCSService(monkeypatch)
+    config.gcp.bucket.on = True
+    manager = AssetManager.from_config("v1")
+    scope = manager.switch("checkpoint")
+    with workflow_step("v1", "fit", config):
+        for i in range(10):
+            scope.get_local_path(str(i)).write_bytes(b"content")
+            scope.upload(str(i))
+    client = manager._bucket
+    original = client.get_metadata
+    calls = []
+
+    def observe(key):
+        if "/checkpoint/" in key:
+            calls.append(key)
+        return original(key)
+
+    monkeypatch.setattr(client, "get_metadata", observe)
+    assert len(scope.list_files()) == 10
+    assert len(calls) == 10
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_multi_file_session_releases_one_token_even_on_error(config, monkeypatch, cloud):
+    from aigear.common.asset_context import RunOwnership
+    if cloud:
+        GCSService(monkeypatch)
+        config.gcp.bucket.on = True
+    manager = AssetManager.from_config("v1")
+    scope = manager.switch("training")
+    with workflow_step("v1", "fit", config):
+        scope.get_local_path("x").write_bytes(b"x")
+        scope.upload("x")
+    calls = []
+    update = RunOwnership._update_reader
+
+    def track(self, token, *, acquire):
+        calls.append((token, acquire))
+        return update(self, token, acquire=acquire)
+
+    monkeypatch.setattr(RunOwnership, "_update_reader", track)
+    with pytest.raises(ValueError, match="decode"):
+        with manager.read_session(), manager.read_session():
+            assert scope.list_files() == ["x"]
+            assert scope.download("x").read_bytes() == b"x"
+            assert len(calls) == 1
+            raise ValueError("decode")
+    assert calls == [(calls[0][0], True), (calls[0][0], False)]
+    assert manager._ownership().read()[0].reader_tokens == []
