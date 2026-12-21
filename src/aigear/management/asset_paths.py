@@ -149,8 +149,14 @@ def local_member(root: Path, key: str) -> Path:
     if parts[0] == "running":
         parts = parts[1:]
     elif parts[0] == "assets" and len(parts) >= 3:
-        parts[2] = re.sub(r"_\d{8}T\d{12}Z$", "", parts[2])
-        identifier(parts[2])
+        run_id, _, stamp = parts[2].rpartition("_")
+        try:
+            started = datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise InvalidAssetPath("Invalid snapshot directory") from exc
+        if snapshot_directory(run_id, started) != parts[2]:
+            raise InvalidAssetPath("Noncanonical snapshot directory")
+        parts[2] = identifier(run_id)
     target = resolve_under(root, "/".join(parts))
     if target != root.joinpath(*parts) or (target.is_file() and target.stat().st_nlink > 1):
         raise InvalidAssetPath("Linked asset paths are not allowed")

@@ -2,10 +2,9 @@
 from contextlib import closing
 from pathlib import Path
 import re
-import shutil
 
 from aigear.db.local_bucket import LocalBucketReader, LocalGCSMock, _transactions
-from aigear.db.storage_common import MANIFEST_LIMIT, crc32c, verified_target
+from aigear.db.storage_common import MANIFEST_LIMIT, crc32c
 from aigear.management.asset_errors import IntegrityError, OperationIncomplete, SnapshotConflict
 from aigear.management.asset_paths import (
     identifier, local_asset_roots, manifest_key, resolve_under, snapshot_prefix, workspace_prefix,
@@ -76,8 +75,11 @@ def migrate_local_assets(bucket_name: str, pipeline_version: str, *, project_dir
         client = LocalGCSMock(None, roots)
         with _transactions(client) as transactions:
             tx = transactions[str(client._database)]
-            if any(client._member(prefix).exists() for prefix in (workspace, f"assets/{version}")):
-                raise SnapshotConflict("Migration requires an unused destination", phase="migration")
+            for prefix in (workspace, f"assets/{version}"):
+                root = client._member(prefix)
+                if root.exists() and (not root.is_dir() or any(
+                        p.is_symlink() or not p.is_dir() for p in root.rglob("*"))):
+                    raise SnapshotConflict("Migration requires an unused destination", phase="migration")
             for key, (row, content) in records.items():
                 if tx.execute("SELECT 1 FROM objects WHERE name=?", (key,)).fetchone():
                     raise SnapshotConflict("Destination already registered", phase="migration")
@@ -85,9 +87,7 @@ def migrate_local_assets(bucket_name: str, pipeline_version: str, *, project_dir
                     target = client._member(key)
                     if target.exists():
                         raise SnapshotConflict("Existing file at destination", phase="migration")
-                    with verified_target(target, row["size"], row["crc32c"]) as temp:
-                        shutil.copyfile(content, temp)
-                    tx.created.append(target)
+                    tx.install(key, content, row["size"], row["crc32c"])
                     content = ""
                 tx.execute("INSERT INTO objects VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
                            (key, row["generation"], row["metageneration"], row["size"], row["crc32c"],
