@@ -48,4 +48,3 @@ with tempfile.TemporaryDirectory(dir=previous) as directory:
         out.write_text(json.dumps(samples, indent=2, sort_keys=True)+"\n", encoding="utf8")
     finally:
         os.chdir(previous)
-

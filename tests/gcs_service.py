@@ -125,5 +125,3 @@ class GCSService:
         properties, _ = self.object(self.key(path))
         self.condition(properties, query_params or {})
         del self.objects[self.key(path)]
-
-
