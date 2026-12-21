@@ -25,12 +25,55 @@ with AssetManager.from_config("v1") as assets:
     address = features.upload("transforms/scale.json")
 ```
 
+Inside a managed step, `get_local_path` declares a write on both backends.
+Call `upload` for each requested output before returning. Use `download` for
+inputs and `exists` for presence checks. A step cannot commit with outstanding
+writes. Local output bytes must still match their registered CRC32C and size
+when the step commits. A mismatched file blocks cleanup. Preserve the file
+and investigate the writer before recovering the run.
+
+## Load a consistent model group
+
+Hold one reader token until both files have been decoded. For example, given
+a trusted model loader, load the complete pair before updating the service.
+
+```python
+def load_pair(version, load_model):
+    with AssetManager.from_config(version) as assets, assets.read_session():
+        scaler = load_model(assets.switch("features").download("scaler_model.pkl"))
+        model = load_model(assets.switch("training").download("logistic_regression.pkl"))
+        return scaler, model
+```
+
+Nested reads on the same manager and thread share the outer token. Exceptions
+release it. A forcibly terminated process cannot run cleanup. Confirm that
+the reader has stopped before using the existing stopped-reader recovery API.
+Only managed writers participate in this protocol. Do not modify the volume
+directly while the service is loading.
+
 Use `download` for reads after step commit. In GCS mode each call fetches the
 pinned generation. Consume paths before the step or manager exits. Locally the
 returned file is the current output and may be overwritten on the next run.
 Treat it as read-only and load models after training. An interrupted writer
 invalidates its outputs. Confirm the worker stopped before recovery, then rerun
 the failed step. Never take over solely on the basis of elapsed time.
+
+## Recover interrupted local operations
+
+Keep the entire control directory on the same filesystem as the bucket.
+Managed backup and migration copies use temporary files and small operation
+records. On the next writable transaction, the local store checks SQLite
+membership and the recorded file identity before removing an interrupted
+copy. A completed deletion can be reconciled only for its original generation.
+Preserve the control directory if a mismatch prevents recovery. Retry an
+interrupted migration after resolving any conflicts. Empty directories left
+by an earlier attempt are allowed. Existing destination files are protected.
+
+File queries validate each matching producer once per query. POSIX metadata
+checks can reuse the registered checksum when the file identity, size and
+timestamps still match. Windows and older entries without this information
+use the full checksum. Downloads and destructive operations verify content
+independently. The scoped API no longer exposes a public bucket client.
 
 | Operation | Local | GCS |
 | --- | --- | --- |
