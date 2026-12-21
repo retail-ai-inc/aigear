@@ -10,7 +10,7 @@ from google.api_core import exceptions as gcs_errors
 from aigear.common.schema.bucket_schema import (
     BucketABC, BucketLifecycle, ObjectMetadata, ObjectNotFound, VersionMismatch,
 )
-from aigear.db.storage_common import atomic_file, check_version, storage_call, utc, version
+from aigear.db.storage_common import CHUNK_SIZE, MANIFEST_LIMIT, verified_target, check_version, storage_call, utc, version
 from aigear.management.asset_paths import relative_path
 
 
@@ -50,6 +50,8 @@ class RealGCS(BucketABC):
         name = relative_path(name)
         with storage_call("read"):
             current = self.get_metadata(name)
+            if name.endswith("/manifest.json") and current.size > MANIFEST_LIMIT:
+                raise ValueError("Manifest too large")
             check_version(current.generation, generation, fixed=True)
             try:
                 return self.bucket.blob(name).download_as_bytes(
@@ -58,15 +60,23 @@ class RealGCS(BucketABC):
                 raise VersionMismatch("Object changed during fixed read", phase="read", cause=exc) from exc
 
     def download(self, bucket_blob_name, local_blob_path, *, generation=None):
-        data = self.read_bytes(bucket_blob_name, generation=generation)
-        with storage_call("download"):
-            atomic_file(Path(local_blob_path), data)
+        name = relative_path(bucket_blob_name)
+        meta = self.get_metadata(name)
+        check_version(meta.generation, version(generation), fixed=True)
+        with storage_call("download"), verified_target(local_blob_path, meta.size, meta.crc32c) as temp:
+            blob = self.bucket.blob(name)
+            blob.chunk_size = CHUNK_SIZE
+            with temp.open("wb") as stream:
+                blob.download_to_file(stream, if_generation_match=int(meta.generation), raw_download=True)
+            check_version(self.get_metadata(name).generation, meta.generation, fixed=True)
 
     def write_bytes(self, name, data, *, if_generation_match=None,
                     custom_time=None, metadata=None, content_type=None):
         condition = version(if_generation_match, zero=True)
         custom_time = utc(custom_time)
         with storage_call("upload"):
+            if name.endswith("/manifest.json") and len(data) > MANIFEST_LIMIT:
+                raise ValueError("Manifest too large")
             blob = self.bucket.blob(relative_path(name))
             blob.cache_control = "no-cache"
             blob.metadata = dict(metadata or {})
@@ -80,9 +90,16 @@ class RealGCS(BucketABC):
     def upload(self, local_blob_name, bucket_blob_name, *, if_generation_match=None,
                custom_time=None, metadata=None, content_type=None):
         with storage_call("upload"):
-            data = Path(local_blob_name).read_bytes()
-            return self.write_bytes(bucket_blob_name, data, if_generation_match=if_generation_match,
-                                    custom_time=custom_time, metadata=metadata, content_type=content_type)
+            blob = self.bucket.blob(relative_path(bucket_blob_name))
+            blob.chunk_size = CHUNK_SIZE
+            blob.cache_control = "no-cache"
+            blob.metadata = dict(metadata or {})
+            if custom_time is not None:
+                blob.custom_time = utc(custom_time)
+            condition = version(if_generation_match, zero=True)
+            blob.upload_from_filename(str(local_blob_name), content_type=content_type or "application/octet-stream",
+                                      if_generation_match=int(condition) if condition else None, checksum="crc32c")
+            return _metadata(blob)
 
     def copy_blob(self, source_blob_name, destination_blob_name, *, destination_bucket=None,
                   source_generation=None, if_generation_match=None, custom_time=None, metadata=None):

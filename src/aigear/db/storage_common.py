@@ -103,3 +103,32 @@ def atomic_file(path, data):
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+CHUNK_SIZE = 4 * 1024 * 1024
+MANIFEST_LIMIT = 16 * 1024 * 1024
+
+
+def file_digest(path):
+    checksum = google_crc32c.Checksum()
+    size = 0
+    with Path(path).open("rb") as stream:
+        while chunk := stream.read(CHUNK_SIZE):
+            size += len(chunk)
+            checksum.update(chunk)
+    return size, base64.b64encode(checksum.digest()).decode("ascii")
+
+
+@contextmanager
+def verified_target(path, size, checksum):
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with tempfile.NamedTemporaryFile(dir=path.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+    try:
+        yield temporary
+        if file_digest(temporary) != (size, checksum):
+            raise IntegrityError("Transferred file checksum differs", phase="download")
+        os.replace(temporary, path)
+    finally:
+        temporary.unlink(missing_ok=True)

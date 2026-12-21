@@ -2,6 +2,11 @@
 from __future__ import annotations
 
 from datetime import datetime, timezone
+from contextlib import contextmanager
+from tempfile import TemporaryDirectory
+from pathlib import Path
+from aigear.management.asset_paths import resolve_under
+from aigear.db.storage_common import file_digest
 from dataclasses import dataclass
 import logging
 from types import MappingProxyType
@@ -26,10 +31,21 @@ logger = logging.getLogger(__name__)
 class ReleaseBundle:
     manifest: ReleaseManifest
     manifest_generation: str
-    files: Mapping[str, bytes]
+    files: Mapping[str, bytes | Path]
+
+
+@contextmanager
+def read_release_files(bucket, path, *, max_attempts=3):
+    """Yield verified release paths, removing all files when the caller exits."""
+    with TemporaryDirectory(prefix="aigear-release-") as root:
+        yield _read_group(bucket, path, max_attempts, Path(root))
 
 
 def read_release(bucket, path, *, max_attempts=3):
+    return _read_group(bucket, path, max_attempts, None)
+
+
+def _read_group(bucket, path, max_attempts, root):
     """Read a whole fixed release group, confirming its manifest again at the end.
 
     No unversioned fallback or local cache is used. Decode every member before
@@ -50,8 +66,14 @@ def read_release(bucket, path, *, max_attempts=3):
                 raise OperationIncomplete('Release group is pending', phase='read')
             members = {}
             for file in manifest.files:
-                data = bucket.read_bytes(f'{prefix}/{file.path}', generation=file.generation)
-                if len(data) != file.size or crc32c(data) != file.crc32c:
+                if root is None:
+                    data = bucket.read_bytes(f'{prefix}/{file.path}', generation=file.generation)
+                    digest = len(data), crc32c(data)
+                else:
+                    data = resolve_under(root, file.path)
+                    bucket.download(f'{prefix}/{file.path}', data, generation=file.generation)
+                    digest = file_digest(data)
+                if digest != (file.size, file.crc32c):
                     raise IntegrityError('Release member checksum differs', phase='read')
                 members[file.path] = data
             if bucket.get_metadata(key).generation != meta.generation:
@@ -95,6 +117,15 @@ def _validate(bucket, prefix, manifest):
 def _write(bucket, key, manifest, generation, operation):
     return bucket.write_bytes(key, manifest.to_json().encode(), if_generation_match=generation,
         content_type='application/json', metadata={'aigear_operation': operation.operation_id})
+
+
+def publication_extras(extra_files):
+    if extra_files is not None and not isinstance(extra_files, (list, tuple)):
+        raise ValueError('extra_files must be a list of explicit artifact file paths')
+    extras = sorted(artifact_path(value) for value in (extra_files or []))
+    if any(value.endswith('/') for value in (extra_files or [])) or len(set(extras)) != len(extras):
+        raise InvalidArtifact('extra_files must contain distinct files', phase='preflight')
+    return extras
 
 
 class ReleaseManager:
@@ -184,11 +215,7 @@ class ReleaseManager:
 
     def publish(self, *, path=None, extra_files=None):
         self._setup(path)
-        if extra_files is not None and not isinstance(extra_files, (list, tuple)):
-            raise ValueError('extra_files must be a list of explicit artifact file paths')
-        extras = sorted(artifact_path(value) for value in (extra_files or []))
-        if any(value.endswith('/') for value in (extra_files or [])) or len(set(extras)) != len(extras):
-            raise InvalidArtifact('extra_files must contain distinct files', phase='preflight')
+        extras = publication_extras(extra_files)
         workspace, generation = self.assets._ownership().read()
         if workspace.pending_operation:
             operation = workspace.pending_operation
