@@ -41,6 +41,7 @@ def prepare_write(context, path):
     validate_file_set([*others, path])
     owned = {o.path for o in manifest.steps.get(context.step, StepRecord(status="missing")).outputs}
     owned.update(o.path for o in manifest.pending_step.outputs)
+    owned.update(w.path for w in manifest.pending_step.writes)
     validate_file_set([name for name in owned if name != path] + [path])
     validate_file_set([o.path for o in manifest.pending_step.outputs if o.path != path] + [path])
     key = f"{workspace_prefix(manifest.pipeline_version)}/{path}"
@@ -118,8 +119,17 @@ def commit_step(context):
     manifest, generation = context.current()
     if manifest.pending_operation is not None:
         raise OperationIncomplete("A workspace operation must finish before step commit", phase="commit")
-    reconcile_writes(context.ownership.bucket, manifest)
     pending = manifest.pending_step
+    if pending.writes:
+        raise OperationIncomplete("Upload every requested output before committing", phase="commit")
+    from aigear.management.asset_operations import verify_object
+    bucket = context.ownership.bucket
+    prefix = workspace_prefix(manifest.pipeline_version)
+    for output in pending.outputs:
+        key = f"{prefix}/{output.path}"
+        verify_object(bucket, key, output)
+        if getattr(bucket, "managed", False):
+            bucket._verify_file(key, output)
     for source in pending.inputs:
         if isinstance(source, ManagedInput):
             producer = valid_step(manifest, source.step_name, context.ownership.bucket, workspace_prefix(manifest.pipeline_version))
@@ -130,7 +140,7 @@ def commit_step(context):
     if not pending.outputs and (pending.inputs or (previous and previous.outputs)):
         raise InvalidArtifact("An artifact step cannot commit zero outputs", phase="commit")
     invalidate_downstream(manifest, context.step)
-    # Persist invalidity and reconciled versions before deleting historical files.
+    # Persist invalidity and verified versions before deleting historical files.
     context.ownership._write(manifest, generation, "commit-preparing")
     if previous:
         retained = {o.path for o in pending.outputs}
