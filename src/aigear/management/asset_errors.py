@@ -76,3 +76,11 @@ class SnapshotNotFound(AssetNotFoundError):
 
 class BackupUnavailable(AssetError):
     """No complete committed release backup is available."""
+
+
+class BackupIntegrityError(IntegrityError):
+    """The frozen backup cannot safely be used for a release."""
+
+
+class ReleaseSizeError(InvalidArtifact):
+    """A release would exceed the storage control document limit."""

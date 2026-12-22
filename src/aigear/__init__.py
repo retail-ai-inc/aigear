@@ -7,3 +7,4 @@ from aigear.management.pipeline_runtime import PipelineRuntime
 
 from aigear.management.asset import AssetManager, AssetScope, AssetMetadata, AssetType
 from aigear.management.manifest import AssetActionStatus
+from aigear.management.release_plan import ReleasePlan
