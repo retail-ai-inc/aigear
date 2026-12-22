@@ -476,6 +476,27 @@ class ModelService:
 
 ---
 
+### Promote the evaluated model
+
+The preceding service loads workspace files. To serve a specific evaluated
+run in GCS mode, register the completed run, review the release plan and pass
+its ID to a separate publishing task. If you used the tutorial's historical
+`feature/` directory, retain that exact spelling for the scaler.
+
+```python
+from aigear import AssetManager
+
+with AssetManager.from_config("logistic_regression") as assets:
+    snapshot = assets.register(tags={"algorithm": "logistic_regression"})
+    selection = dict(snapshot_id=snapshot.run_id, extra_files=["feature/scaler_model.pkl"])
+    plan = assets.publish_to_release_bucket(**selection, dry_run=True)
+    print(plan.model_dump_json(indent=2))
+```
+
+The [release runbook](asset-release-operations.md) explains how to verify
+the evaluated files, transfer the plan ID and load the model and scaler as
+one group. The service must explicitly choose the release reader to use it.
+
 ## 6. Docker Images(Artifact Registry)
 
 Both generated Dockerfiles copy the entire workspace before application code.

@@ -188,6 +188,14 @@ for GCS. Both modes require `train_bucket.bucket_name`. Mount the entire
 See the [asset upgrade guide](docs/asset-management-upgrade.md) for explicit
 backups, historical `feature/` data and release compatibility.
 
+### Publish a verified release
+
+Preview a sealed run with `aigear-assets publish --version v1 --snapshot-id RUN_ID --dry-run --json`.
+Review the source generations, removed files and backup impact before passing the
+same selection and `--expected-plan-id` to the publishing job. Local mode returns
+`skipped`. See the [release runbook](docs/asset-release-operations.md) for the
+reader upgrade order, versioned handoff, recovery and rollback.
+
 ---
 
 > For a complete end-to-end walkthrough — from writing pipeline code and building images to deploying a gRPC model service on Kubernetes — see the **[Tutorial](docs/tutorial.md)**.

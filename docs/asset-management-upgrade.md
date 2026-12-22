@@ -113,6 +113,12 @@ Use `assets.publish_to_release_bucket(extra_files=["features/scaler_model.pkl"])
 For rollback use `assets.rollback_release()` or point the service to the previous
 validated deployment. Keep the upgraded readers for mixed-category manifests.
 
+For version 2 release groups, upgrade every consumer to `read_release_files`
+or `read_release` before the first new publish. Finish any version 1 pending
+operation with its original parameters. Stop legacy writers on that target.
+The new publisher uses a bucket-wide prefix registry and an independent
+operation journal. See the [release runbook](asset-release-operations.md).
+
 ## Optional offline import from 0.3.0
 
 Stop readers and writers. Resolve old journals, reader tokens, failed runs

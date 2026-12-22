@@ -92,3 +92,10 @@ docker compose -f docker-compose-ms.yml up
 
 [Dependency guide](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/dependency-management.md)
 | [Tutorial](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/tutorial.md)
+| [Release runbook](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/asset-release-operations.md)
+
+With a release-capable SDK, preview a completed run using
+`aigear-assets publish --version VERSION --snapshot-id RUN_ID --dry-run --json`.
+Add each required preprocessing file with `--extra-file`. Confirm the plan
+contains the entire serving group before publishing. In local mode this
+command returns `skipped` and leaves your training files untouched.

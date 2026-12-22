@@ -7,6 +7,7 @@ All CLI entry points are installed as standalone commands by `pip install aigear
 | `aigear-init` | Initialize a new project scaffold |
 | `aigear-infra` | Create infrastructure (buckets, IAM, Pub/Sub, schedulers) |
 | `aigear-task` | Run a pipeline step or start a gRPC model service |
+| [`aigear-assets`](asset-release-operations.md) | Preview, publish, inspect, resume or roll back a managed release. See [JSON error codes and repair procedures](asset-release-operations.md#diagnose-a-failed-delivery) |
 | `aigear-scheduler` | Create a Cloud Scheduler job for pipeline steps |
 | `aigear-image` | Build and optionally push Docker images to Artifact Registry |
 | `aigear-model` | Generate YAML and manage the lifecycle of a gRPC model service (deploy, update, delete, status) |
