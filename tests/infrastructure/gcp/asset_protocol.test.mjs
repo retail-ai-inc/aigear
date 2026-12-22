@@ -7,6 +7,7 @@ import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CloudRunProtocol, GCSManifestStore, ExecutionConflict, OperationIncomplete, reconcileStoppedStep,
   dispatchManagedTask } from '../../../src/aigear/infrastructure/gcp/function/asset_protocol.js';
+import { sealSnapshots } from '../../../src/aigear/infrastructure/gcp/function/snapshot_protocol.js';
 
 // Load the real index.js, replacing only unavailable cloud SDK transports.
 registerHooks({ resolve(specifier, context, next) {
@@ -418,4 +419,14 @@ test('same business key across deliveries binds one run and rejects input drift'
   assert.equal(result.run_id, task.run_id);
   assert.equal(calls.length, 1);
   await assert.rejects(processManagedMessage([{ ...again, input_version: 'other' }], {}, options));
+});
+
+test('Node sealing preserves pending Python registration metadata and ownership', async () => {
+  const store = new Store();
+  const pending = { kind: 'register', operation_id: 'register-01', phase: 'metadata',
+    registration_data: { description: 'baseline', tags: { algorithm: 'lr' }, metrics: {} } };
+  store.manifest.pending_operation = structuredClone(pending);
+  await assert.rejects(sealSnapshots(store, store.manifest), OperationIncomplete);
+  assert.equal(store.generation, '0');
+  assert.deepEqual(store.manifest.pending_operation, pending);
 });

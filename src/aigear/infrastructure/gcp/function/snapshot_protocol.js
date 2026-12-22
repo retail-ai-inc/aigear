@@ -223,6 +223,9 @@ export async function sealSnapshots(store, manifest) {
   const current = (await store.read()).manifest;
   if (current.pending_operation) {
     if (current.pending_operation.kind !== 'register') throw new OperationIncomplete('Pending operation prevents sealing');
+    if (current.pending_operation.registration_data != null) {
+      throw new OperationIncomplete('Resume registration metadata with the Python SDK before sealing');
+    }
     await completeRegistration(store, current.pending_operation);
   }
   let pageToken;

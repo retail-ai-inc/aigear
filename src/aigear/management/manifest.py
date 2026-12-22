@@ -200,9 +200,22 @@ class PendingOperation(Contract):
     predecessor_operation_id: Optional[Text] = None
     cleanup_targets: List[ObjectVersion] = Field(default_factory=list)
     error: Optional[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]] = None
+    registration_data: Optional[dict] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_operation(self, handler):
+        data = handler(self)
+        if self.registration_data is None:
+            data.pop("registration_data", None)
+        return data
 
     @model_validator(mode="after")
     def validate_progress(self):
+        if self.registration_data is not None:
+            from .registration import validate
+            if self.kind != "register" or set(self.registration_data) != {"description", "metrics", "tags"}:
+                raise ValueError("Invalid registration intent")
+            validate(**self.registration_data)
         targets = [t.key for t in self.expected_targets]
         paths.validate_file_set(targets)
         _unique([p.target.key for p in self.progress], "verified target keys")
@@ -491,6 +504,9 @@ class ActionResult(Contract):
 
 
 class SnapshotInfo(ActionResult):
+    description: str = ""
+    metrics: Dict[str, int | float] = Field(default_factory=dict)
+    tags: Dict[str, str] = Field(default_factory=dict)
     pipeline_version: Identifier
     run_id: Identifier
     location: Literal["assets", "trash"]

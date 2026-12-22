@@ -4,6 +4,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from pathlib import Path
 from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
 from aigear.management.manifest import AssetActionStatus
 from aigear.management.asset_paths import release_prefix, local_member
 from aigear.db.storage_common import file_digest, storage_call
@@ -172,23 +173,32 @@ class Assets:
             return context.ownership
         return RunOwnership(self._bucket, self.pipeline_version)
 
+    def _query_batch(self, read, items):
+        if not self.bucket_on or len(items) < 2:
+            return [read(item) for item in items]
+        with ThreadPoolExecutor(max_workers=4) as pool:
+            return list(pool.map(read, items))
+
     def _snapshots(self, locations=('assets',)):
         if self._local_store_absent():
             return []
+        bucket = self._bucket
+        def read(meta):
+            payload = (bucket._read_listed(meta) if hasattr(bucket, "_read_listed")
+                       else bucket.read_bytes(meta.name, generation=meta.generation))
+            snapshot = SnapshotManifest.from_json(payload)
+            expected = manifest_key(snapshot_prefix(snapshot.location, snapshot.pipeline_version,
+                                                    snapshot.run_id, snapshot.run_started_at))
+            if snapshot.pipeline_version != self.pipeline_version or meta.name != expected:
+                raise SnapshotConflict('Snapshot identity differs from its location', phase='query')
+            return meta, snapshot
         found = []
         for location in locations:
             if location == 'trash' and not self._trash_enabled():
                 continue
-            for meta in self._bucket.list_metadata(f'{location}/{self.pipeline_version}/'):
-                if not meta.name.endswith('/manifest.json'):
-                    continue
-                snapshot = SnapshotManifest.from_json(self._bucket.read_bytes(meta.name, generation=meta.generation))
-                expected = manifest_key(snapshot_prefix(snapshot.location, snapshot.pipeline_version,
-                                                        snapshot.run_id, snapshot.run_started_at))
-                if snapshot.pipeline_version != self.pipeline_version or meta.name != expected:
-                    raise SnapshotConflict('Snapshot identity differs from its location', phase='query')
-                found.append((meta, snapshot))
-        return found
+            found.extend(meta for meta in bucket.list_metadata(f'{location}/{self.pipeline_version}/')
+                         if meta.name.endswith('/manifest.json'))
+        return self._query_batch(read, found)
 
     def _local_store_absent(self):
         return (self._client is None and not self.bucket_on
@@ -209,11 +219,31 @@ class Assets:
             sources={name: ProductionIdentity(producer_run_id=step.producer_run_id,
                      producer_step_revision=step.producer_step_revision) for name, step in snapshot.steps.items()})
 
-    def list(self, *, include_trash=False):
+    def list(self, *, include_trash=False, tags=None):
+        from .registration import Registration, validate
+        tags = validate("", {}, {} if tags is None else tags)["tags"]
         values = self._logical_snapshots()
-        return [self._info(snapshot, operation=operation) for _, snapshot, operation in
-                sorted(values, key=lambda value: (-value[1].registered_at.timestamp(), value[1].run_id))
-                if snapshot.committed and (include_trash or snapshot.location == 'assets')]
+        selected = [(s,op) for _,s,op in values if s.committed and (include_trash or s.location=='assets')]
+        if not selected:
+            return []
+        selected.sort(key=lambda item: (-item[0].registered_at.timestamp(),item[0].run_id))
+        roots = {"trash" if s.location=="trash" else "runtime" for s,_ in selected}
+        index = {m.name:m for root in roots for m in self._bucket.list_metadata(
+            f"{root}/registrations/{self.pipeline_version}/")}
+        records = [Registration(self, s.run_id, s.location) for s,_ in selected]
+        def load(item):
+            record, (snapshot, _) = item
+            return record.load(snapshot, index)
+        rows = self._query_batch(load, list(zip(records,selected)))
+        results = []
+        for (snapshot,operation),data in zip(selected,rows):
+            if not data and operation and operation.kind in ("retire", "restore"):
+                other = "assets" if snapshot.location == "trash" else "trash"
+                data = Registration(self, snapshot.run_id, other).load(snapshot)
+            info = self._info(snapshot, operation=operation).model_copy(update=data)
+            if tags.items() <= info.tags.items():
+                results.append(info)
+        return results
 
     def _logical_snapshots(self):
         from aigear.management.snapshot_transfer import _same_members
@@ -252,6 +282,9 @@ class Assets:
             current = workspace.pending_operation
             if current:
                 source = current.source.manifest
+                if current.registration_data is not None and any(
+                        snapshot.run_id == source.last_run_id for _,snapshot,_ in result):
+                    raise OperationIncomplete("Registration metadata pending", operation_id=current.operation_id)
                 run_id = source.run_id if isinstance(source, SnapshotManifest) else None
                 result = [(meta, snapshot, current if snapshot.run_id == run_id else operation)
                           for meta, snapshot, operation in result]
@@ -259,6 +292,8 @@ class Assets:
 
     def _begin_transfer(self, meta, snapshot, *, kind='retire', target=None):
         from aigear.management.artifact_validity import valid_step
+        from .registration import Registration
+        Registration(self, snapshot.run_id, snapshot.location).load(snapshot)
         ownership = self._ownership()
         workspace, generation = ownership.read()
         if workspace.reader_tokens:
@@ -545,19 +580,26 @@ class Assets:
                 and bool(execution.expected_steps)
                 and set(execution.expected_steps).issubset(execution.committed_steps))
 
-    def register(self):
+    def register(self, *, description=None, metrics=None, tags=None):
+        from .registration import validate
+        data = None
+        if description is not None or metrics is not None or tags is not None:
+            data = validate("" if description is None else description,
+                            {} if metrics is None else metrics, {} if tags is None else tags)
         if self.bucket_on:
-            return self._with_terminal_recovery(self._register)
+            return self._with_terminal_recovery(lambda: self._register(data))
         try:
-            return self._register()
+            return self._register(data)
         except Exception as exc:
             current, _ = self._ownership().read()
             pending = current.pending_operation
-            if pending and pending.kind == "register" and pending.operation_id == getattr(exc, "operation_id", None):
+            if (pending and pending.kind == "register" and pending.phase != "metadata"
+                    and pending.operation_id == getattr(exc, "operation_id", None)):
                 self._abort_registration(pending)
             raise
 
-    def _register(self):
+    def _register(self, data=None):
+        from .registration import Registration
         ownership = self._ownership()
         manifest, generation = ownership.read()
         context = active_context(required=False)
@@ -566,6 +608,8 @@ class Assets:
         if manifest.pending_operation:
             if manifest.pending_operation.kind != 'register':
                 raise OperationIncomplete('Another workspace operation is pending', phase='register')
+            if data is not None and data != manifest.pending_operation.registration_data:
+                raise SnapshotConflict("Registration retry cannot change metadata")
             if context is None and manifest.execution and manifest.execution.status in {'running', 'waiting'}:
                 raise ExecutionConflict('An active run owns pending registration', phase='register')
             return self._resume_register(manifest.pending_operation)
@@ -614,19 +658,46 @@ class Assets:
             if set(previous.steps) == set(selected):
                 if context is None and not previous.sealed:
                     self._seal_run(manifest)
-                    return self.get(run_id)
-                return self._info(previous)
-            if previous.sealed:
+                    return self._register(data)
+                record = Registration(self, run_id)
+                _, existing = record.read()
+                if existing and data is not None and existing["data"] != data:
+                    raise SnapshotConflict("Conflicting registration metadata")
+                if data is None or (existing and existing["identity"]):
+                    return self._info(previous).model_copy(update=record.load(previous))
+            elif previous.sealed:
                 raise SnapshotConflict('Sealed snapshots cannot be appended', phase='register')
         added = [output for name, step in selected.items() if previous is None or name not in previous.steps for output in step.outputs]
         operation = PendingOperation(operation_id=uuid4().hex, kind='register', phase='preparing',
+            registration_data=data,
             started_at=datetime.now(timezone.utc), source=FixedManifest(object=ObjectVersion(key=ownership.key, generation=generation), manifest=manifest.model_copy(deep=True)),
             previous_targets=[FixedManifest(object=ObjectVersion(key=key, generation=meta.generation), manifest=previous)] if previous else [],
             expected_targets=[ObjectExpectation(key=f'{prefix}/{output.path}', generation=None) for output in added]
                              + [ObjectExpectation(key=key, generation=meta.generation if meta else None)])
+        if data and previous and previous.sealed:
+            operation.phase = "metadata"
+            operation.target_manifest_generation = meta.generation
         manifest.pending_operation = operation
         ownership._write(manifest, generation, 'register-preparing')
+        if operation.phase == "metadata":
+            return self._finish_registration(operation, previous, meta.generation)
         return self._resume_register(operation)
+
+    def _finish_registration(self, operation, snapshot, generation):
+        from .registration import Registration
+        data = {}
+        if operation.registration_data is not None:
+            if not snapshot.sealed or not snapshot.committed or snapshot.pending_operation:
+                raise OperationIncomplete("Snapshot not sealed", operation_id=operation.operation_id)
+            if operation.phase != "metadata":
+                operation.phase = "metadata"
+                operation.target_manifest_generation = generation
+                self._persist_operation(operation)
+            record = Registration(self, snapshot.run_id)
+            record.begin(operation.registration_data, operation.operation_id)
+            data = record.finish(snapshot, generation)
+        self._clear_operation(operation)
+        return self._info(snapshot).model_copy(update=data)
 
     def _resume_register(self, operation, *, sealing=False):
         source = operation.source.manifest
@@ -712,13 +783,28 @@ class Assets:
             target = SnapshotManifest.from_json(self._bucket.read_bytes(key, generation=target_meta.generation))
         except ObjectNotFound:
             target_meta, target = None, None
+        if operation.phase == "metadata":
+            if not target or target.run_id != execution.run_id or not operation.registration_data:
+                raise SnapshotConflict("Metadata target changed")
+            if (operation.target_manifest_generation is not None
+                    and target_meta.generation != operation.target_manifest_generation):
+                raise SnapshotConflict("Metadata manifest generation changed")
+            if operation.previous_targets and operation.previous_targets[0].manifest.sealed:
+                if target_meta.generation != operation.previous_targets[0].object.generation:
+                    raise SnapshotConflict("Sealed manifest changed")
+            elif (target.source_revision != source.revision or set(target.steps) != set(selected)
+                  or any(_step_identity(target.steps[name]) != _step_identity(step)
+                         for name, step in selected.items())):
+                raise SnapshotConflict("Registration source changed")
+            for name in target.steps:
+                valid_step(target, name, self._bucket, prefix)
+            return self._finish_registration(operation, target, target_meta.generation)
         if target and target.pending_operation is None and target.committed and target.source_revision == source.revision:
             if set(target.steps) != set(selected) or any(_step_identity(target.steps[name]) != _step_identity(step) for name, step in selected.items()):
                 raise SnapshotConflict('Committed retry differs from fixed registration', phase='register')
             for name in target.steps:
                 valid_step(target, name, self._bucket, prefix)
-            self._clear_operation(operation)
-            return self._info(target)
+            return self._finish_registration(operation, target, target_meta.generation)
         if target and target.pending_operation and target.pending_operation.operation_id == operation.operation_id:
             self._validate_register_source(operation)
         if target is None or target.pending_operation is None:
@@ -758,9 +844,8 @@ class Assets:
         for member in target.committed_files():
             verify_object(self._bucket, f'{prefix}/{member.path}', member)
         target = SnapshotManifest.model_validate(target.model_dump())
-        self._bucket.write_json(key, target.model_dump(mode='json'), if_generation_match=target_meta.generation)
-        self._clear_operation(operation)
-        return self._info(target)
+        committed = self._bucket.write_json(key, target.model_dump(mode='json'), if_generation_match=target_meta.generation)
+        return self._finish_registration(operation, target, committed.generation)
 
     def _seal_run(self, manifest):
         current, _ = RunOwnership(self._bucket, self.pipeline_version).read()

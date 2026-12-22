@@ -188,6 +188,8 @@ def resume_transfer(assets, operation):
             assets._persist_operation(operation)
     target.retired_at = operation.retired_at if location == 'trash' else None
     verify_target(target, retention=True)
+    from .registration import move_registration
+    move_registration(assets, fixed, location, target.retired_at)
     target.pending_operation = None
     target.revision += 1
     target.updated_at = datetime.now(timezone.utc)
