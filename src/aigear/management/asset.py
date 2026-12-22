@@ -248,6 +248,81 @@ def _argument(value, alias, default=_UNSET):
 
 
 class AssetManager(Assets, Generic[T]):
+    @contextmanager
+    def read_release_files(self, *, path=None, max_attempts=3):
+        """Keep a verified group alive only for the duration of the consumer load."""
+        from .asset_paths import release_prefix
+        from .release import read_release_files
+        if not self.bucket_on:
+            raise InvalidArtifact("Release reads require GCS")
+        prefix = release_prefix(self.pipeline_version, path)
+        with read_release_files(self._release_bucket, prefix, max_attempts=max_attempts) as group:
+            if group.manifest.pipeline_version != self.pipeline_version:
+                raise IntegrityError("Unexpected release pipeline")
+            yield group
+
+    def publish_to_release_bucket(self, *, path=None, extra_files=None, source=None,
+                                  snapshot_id=None, primary_type=None, dry_run=False, expected_plan_id=None):
+        from .release import publication_extras
+        from .release_sources import check_source
+        from .asset_paths import identifier
+        if source is not None:
+            if any(x is not None for x in (snapshot_id, primary_type, extra_files)):
+                raise ValueError("External sources cannot use a workspace selection")
+            kind = check_source(source)
+        else:
+            kind = "workspace" if snapshot_id is None else "snapshot"
+            if snapshot_id is not None:
+                identifier(snapshot_id)
+        primary = "training" if primary_type is None else category_segment(primary_type)
+        extras = publication_extras(extra_files)
+        return self._deliver(path, kind, source, snapshot_id, primary, extras, dry_run, expected_plan_id)
+
+    def rollback_release(self, *, path=None, dry_run=False, expected_plan_id=None):
+        return self._deliver(path, "rollback", None, None, None, [], dry_run, expected_plan_id)
+
+    def _deliver(self, path, kind, source, snapshot_id, primary, extras, dry_run, expected):
+        from .asset_paths import release_prefix
+        from .delivery import Publisher
+        from .release_plan import ReleasePlan
+        prefix = release_prefix(self.pipeline_version, path)
+        if not self.bucket_on:
+            skipped = self._skip("rollback" if kind == "rollback" else "publish", dry_run=dry_run)
+            if dry_run:
+                return ReleasePlan(pipeline_version=self.pipeline_version, target=prefix, source_type=kind,
+                                   status="skipped", reason="local_mode")
+            return skipped
+        if kind == "rollback" and not dry_run and expected is None:
+            from .release import _read
+            from .manifest import ReleaseManifest
+            _, current = _read(self._release_bucket, prefix + "/manifest.json")
+            if isinstance(current, ReleaseManifest) and current.pending_operation:
+                return super().rollback_release(path=path)
+        if kind == "workspace" and not dry_run and expected is None and primary == "training":
+            pending = self._ownership().read()[0].pending_operation
+            if pending and pending.kind == "publish":
+                return super().publish_to_release_bucket(path=path, extra_files=extras)
+        with Publisher(self, path) as publisher:
+            return publisher.run(kind, source, snapshot_id, primary, extras, dry_run, expected)
+
+    def release_status(self, operation_id):
+        return self._operation(operation_id)
+
+    def resume_release(self, operation_id, *, source=None, confirm_stopped=None):
+        return self._operation(operation_id, resume=True, source=source, confirm_stopped=confirm_stopped)
+
+    def _operation(self, operation_id, **options):
+        from .asset_paths import identifier
+        from .delivery import Publisher
+        from .release_sources import check_source
+        identifier(operation_id)
+        if options.get("source") is not None:
+            check_source(options["source"])
+        if not self.bucket_on:
+            return self._skip("resume" if options else "status")
+        with Publisher(self) as publisher:
+            return publisher.operation(operation_id, **options)
+
     def __init__(self, pipeline_version, *, asset_type_enum=AssetType, **kwargs):
         if not isinstance(asset_type_enum, type) or not issubclass(asset_type_enum, StrEnum):
             raise TypeError("Expected a StrEnum class")

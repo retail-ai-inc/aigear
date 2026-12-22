@@ -12,6 +12,8 @@ import logging
 from types import MappingProxyType
 from typing import Mapping
 from uuid import uuid4
+import json
+from .release_plan import Delivery
 
 from aigear.common.asset_context import RunOwnership, active_context
 from aigear.common.schema.bucket_schema import ObjectNotFound, PreconditionFailed, VersionMismatch
@@ -28,8 +30,15 @@ logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
+class TargetVersion:
+    generation: str
+    size: int
+    crc32c: str
+
+
+@dataclass(frozen=True)
 class ReleaseBundle:
-    manifest: ReleaseManifest
+    manifest: ReleaseManifest | Delivery
     manifest_generation: str
     files: Mapping[str, bytes | Path]
 
@@ -61,7 +70,7 @@ def _read_group(bucket, path, max_attempts, root):
         try:
             meta = bucket.get_metadata(key)
             payload = bucket.read_bytes(key, generation=meta.generation)
-            manifest = ReleaseManifest.from_json(payload)
+            manifest = decode_release(payload)
             if not manifest.committed or manifest.pending_operation:
                 raise OperationIncomplete('Release group is pending', phase='read')
             members = {}
@@ -99,12 +108,24 @@ def _same_files(left, right):
     return {file.path: _file_identity(file) for file in left} == {file.path: _file_identity(file) for file in right}
 
 
+def decode_release(payload):
+    try:
+        data = json.loads(payload)
+        if data.get("schema_version") == 2:
+            if data.get("committed") is False:
+                raise OperationIncomplete("Pending delivery", phase="read", operation_id=data.get("operation_id"))
+            return Delivery.model_validate(data)
+    except (ValueError, AttributeError, TypeError) as exc:
+        raise IntegrityError("Invalid delivery manifest", cause=exc) from exc
+    return ReleaseManifest.from_json(payload)
+
+
 def _read(bucket, key):
     try:
         meta = bucket.get_metadata(key)
     except ObjectNotFound:
         return None, None
-    return meta, ReleaseManifest.from_json(bucket.read_bytes(key, generation=meta.generation))
+    return meta, decode_release(bucket.read_bytes(key, generation=meta.generation))
 
 
 def _validate(bucket, prefix, manifest):
@@ -188,6 +209,11 @@ class ReleaseManager:
     def _control(self):
         return RunOwnership(self.source_bucket, self.assets.pipeline_version).read()
 
+    def _legacy_gate(self, operation=None, *, finish=False):
+        from .delivery import Publisher
+        with Publisher(self.assets, self.prefix) as publisher:
+            publisher.registry(operation.operation_id if operation else None, legacy=True, finish=finish)
+
     def _idle(self, workspace):
         if workspace.reader_tokens:
             raise ExecutionConflict('Workspace has active readers', phase='acquire')
@@ -225,6 +251,7 @@ class ReleaseManager:
             return self._retry(operation)
         self._idle(workspace)
         files = self._select(workspace, extras, flatten_paths=True)
+        self._legacy_gate()
         current_meta, current = _read(self.bucket, self.key)
         backup_meta, backup = _read(self.bucket, self.backup_key)
         if (current and current.pending_operation) or (backup and backup.pending_operation):
@@ -276,6 +303,19 @@ class ReleaseManager:
         return meta, current
 
     def _reserve(self, operation):
+        # Hold the shared prefix CAS until the v1 pending manifest takes over.
+        try:
+            self._legacy_gate(operation)
+        except ExecutionConflict:
+            if operation.target_manifest_generation is None and not operation.predecessor_operation_id:
+                self.assets._clear_operation(operation)
+            raise
+        try:
+            return self._reserve_manifest(operation)
+        finally:
+            self._legacy_gate(operation, finish=True)
+
+    def _reserve_manifest(self, operation):
         meta, current = _read(self.bucket, self.key)
         if current and current.pending_operation and current.pending_operation.operation_id == operation.operation_id:
             if operation.target_manifest_generation is None:
@@ -518,6 +558,7 @@ class ReleaseManager:
                 raise ExecutionConflict('Original publisher must have stopped before rollback', phase='rollback')
         else:
             self._idle(workspace)
+            self._legacy_gate()
         backup_meta, backup = _read(self.bucket, self.backup_key)
         if backup is None or not backup.committed or backup.pending_operation:
             raise BackupUnavailable('No complete committed backup is available', operation_id=pending.operation_id if pending else None, phase='rollback')
@@ -545,7 +586,7 @@ class ReleaseManager:
             for progress in pending.progress:
                 if progress.target.key.startswith(self.prefix + '/'):
                     path = progress.target.key[len(self.prefix)+1:]
-                    known[path] = ArtifactObject(path='training/' + path, generation=progress.target.generation,
+                    known[path] = TargetVersion(generation=progress.target.generation,
                         size=progress.size, crc32c=progress.crc32c)
             recorded = {item.target.key: item for item in pending.progress}
             candidates = {file.path: file for file in self._select(pending.source.manifest, pending.extra_files,
@@ -565,7 +606,7 @@ class ReleaseManager:
                     candidate = candidates[path]
                     if (actual.metadata.get('aigear_source_generation'), actual.size, actual.crc32c) != (candidate.source_object.generation, candidate.size, candidate.crc32c):
                         raise SnapshotConflict('Candidate provenance changed', phase='rollback')
-                    known[path] = ArtifactObject(path='training/' + path, generation=actual.generation, size=actual.size, crc32c=actual.crc32c)
+                    known[path] = TargetVersion(generation=actual.generation, size=actual.size, crc32c=actual.crc32c)
                 else:
                     path = expected.key[len(self.prefix)+1:]
                     if path not in known or actual.generation != known[path].generation:
