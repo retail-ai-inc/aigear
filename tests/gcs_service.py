@@ -93,10 +93,16 @@ class GCSService:
         return download
 
     def list_method(self):
-        def listing(bucket, prefix=""):
-            result = []
+        def listing(bucket, prefix="", delimiter=None):
+            class Listing(list):
+                pass
+            result = Listing()
+            result.prefixes = set()
             for (bucket_name, name), (properties, _) in self.objects.items():
                 if bucket_name == bucket.name and name.startswith(prefix):
+                    if delimiter and delimiter in name[len(prefix):]:
+                        result.prefixes.add(prefix + name[len(prefix):].split(delimiter, 1)[0] + delimiter)
+                        continue
                     blob = bucket.blob(name)
                     blob._set_properties(copy.deepcopy(properties))
                     result.append(blob)

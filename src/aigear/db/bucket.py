@@ -45,6 +45,15 @@ class RealGCS(BucketABC):
             return sorted((_metadata(b) for b in self.bucket.list_blobs(prefix=prefix)),
                           key=lambda m: m.name)
 
+    def _list_level(self, prefix=""):
+        """Only immediate children, including common prefixes, for alias checks."""
+        if prefix:
+            relative_path(prefix)
+        with storage_call("list"):
+            iterator = self.bucket.list_blobs(prefix=prefix, delimiter="/")
+            names = {blob.name for blob in iterator}
+            return names | iterator.prefixes
+
     def read_bytes(self, name, *, generation=None):
         generation = version(generation)
         name = relative_path(name)
@@ -53,9 +62,17 @@ class RealGCS(BucketABC):
             if name.endswith("/manifest.json") and current.size > MANIFEST_LIMIT:
                 raise ValueError("Manifest too large")
             check_version(current.generation, generation, fixed=True)
+            return self._read_listed(current)
+
+    def _read_listed(self, meta):
+        """Use the list result as the size and generation precondition."""
+        name = relative_path(meta.name)
+        if meta.size > MANIFEST_LIMIT and name.endswith("/manifest.json"):
+            raise ValueError("Manifest too large")
+        with storage_call("read"):
             try:
                 return self.bucket.blob(name).download_as_bytes(
-                    if_generation_match=int(generation or current.generation), checksum="crc32c")
+                    if_generation_match=int(meta.generation), checksum="crc32c")
             except gcs_errors.PreconditionFailed as exc:
                 raise VersionMismatch("Object changed during fixed read", phase="read", cause=exc) from exc
 
