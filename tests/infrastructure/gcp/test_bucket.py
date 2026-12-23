@@ -76,7 +76,7 @@ def test_add_permissions_builds_correct_command(mock_run_sh):
         [
             "gcloud", "storage", "buckets", "add-iam-policy-binding", "gs://my-bucket",
             "--member=serviceAccount:sa@my-project.iam.gserviceaccount.com",
-            "--role=roles/storage.admin",
+            "--role=roles/storage.objectAdmin",
             "--project=my-project",
         ],
         check=True,

@@ -14,6 +14,8 @@ from aigear.db.storage_common import crc32c
 
 class GCSService:
     def __init__(self, monkeypatch):
+        # A simulated bucket has no real telemetry endpoint or billing metadata.
+        monkeypatch.setenv("DISABLE_GCS_PYTHON_CLIENT_OTEL_BUCKET_METADATA", "true")
         self.objects = {}
         self.buckets = {}
         self.sequence = 100

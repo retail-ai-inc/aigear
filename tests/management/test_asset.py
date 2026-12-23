@@ -116,7 +116,7 @@ def test_real_gcs_download_upload_and_copy_use_expected_blob_names(tmp_path, mon
     storage_client = Mock()
     monkeypatch.setattr(bucket.storage, "Client", Mock(return_value=storage_client))
     client = bucket.RealGCS("project", "models")
-    remote = storage_client.get_bucket.return_value
+    remote = storage_client.bucket.return_value
     blob = remote.blob.return_value
     blob.generation = 1
     blob.metageneration = 1
@@ -146,7 +146,7 @@ def test_real_gcs_missing_copy_source_is_not_copied(monkeypatch):
     storage_client = Mock()
     monkeypatch.setattr(bucket.storage, "Client", Mock(return_value=storage_client))
     client = bucket.RealGCS("project", "models")
-    remote = storage_client.get_bucket.return_value
+    remote = storage_client.bucket.return_value
     from google.api_core.exceptions import NotFound
     remote.blob.return_value.reload.side_effect = NotFound("missing")
     with pytest.raises(bucket.ObjectNotFound):

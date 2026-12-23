@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aigear import Assets
+from aigear import AssetManager
 from aigear.common.asset_runtime import workflow_step
 from aigear.common.schema.bucket_schema import StoragePermissionDenied
 from aigear.management.asset import AssetManagement
@@ -20,12 +20,12 @@ def project(tmp_path, monkeypatch):
         bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
     feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
     model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
+    assets = AssetManager('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
     def publish(version, *, valid=True):
         with workflow_step('v1', 'training', config):
             feature.get_local_path('scaler.json').write_bytes(json.dumps({'version': version}).encode()); feature.upload('scaler.json')
             model.get_local_path('model.json').write_bytes(json.dumps({'version': version}).encode() if valid else b'invalid-json'); model.upload('model.json')
-        assets.publish(extra_files=['feature/scaler.json'])
+        assets.register_to_release_gcs(asset_id=assets.register().asset_id, extra_files=['feature/scaler.json'])
     publish(1)
     return assets, publish
 
@@ -85,7 +85,12 @@ def test_failed_reload_preserves_old_group_and_new_consumer_unready(project, mon
         original = bucket.read_bytes
         monkeypatch.setattr(bucket, 'read_bytes', lambda key, **kwargs: b'wrong' if key == 'v1/model.json' else original(key, **kwargs))
     else:
-        monkeypatch.setattr(assets._bucket, 'copy_blob', lambda *a, **k: (_ for _ in ()).throw(OSError('candidate failed')))
+        original = bucket.copy_blob
+        def interrupt(src, dest, **kwargs):
+            if dest == 'v1/model.json':
+                raise OSError('candidate failed')
+            return original(src, dest, **kwargs)
+        monkeypatch.setattr(bucket, 'copy_blob', interrupt)
         with pytest.raises(OperationIncomplete): publish(2)
     with pytest.raises(OperationIncomplete): consumer.reload()
     assert consumer.current is old

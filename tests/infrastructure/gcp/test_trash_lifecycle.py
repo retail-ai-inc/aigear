@@ -15,10 +15,10 @@ def test_merge_replaces_only_owned_rule_and_retains_unrelated_order_without_muta
     rules = [unrelated, trash_rule(10), transition]
     original = deepcopy(rules)
     updated = merge_trash_lifecycle(rules, 30)
-    assert updated == [unrelated, trash_rule(30), transition]
+    assert updated == [unrelated, transition]
     assert rules == original
     assert merge_trash_lifecycle(updated, 30) == updated
-    assert merge_trash_lifecycle([unrelated], 30) == [unrelated, trash_rule(30)]
+    assert merge_trash_lifecycle([unrelated], 30) == [unrelated]
 
 
 @pytest.mark.parametrize('condition', [
@@ -27,6 +27,9 @@ def test_merge_replaces_only_owned_rule_and_retains_unrelated_order_without_muta
     {'matchesPrefix': ['trash/', 'tmp/'], 'daysSinceCustomTime': 30},
     {'matchesPrefix': ['trash/'], 'daysSinceCustomTime': 30, 'age': 1},
     {'matchesPrefix': ['trash/'], 'daysSinceCustomTime': True},
+    {'matchesPrefix': ['assets/'], 'age': 10},
+    {'matchesPrefix': ['runtime/references/'], 'age': 10},
+    {'matchesPrefix': ['running'], 'age': 10},
 ])
 def test_broad_or_ambiguous_delete_rules_are_rejected(condition):
     with pytest.raises(SnapshotConflict):
@@ -44,8 +47,8 @@ def test_malformed_rule_lists_are_rejected(rules):
 
 
 def test_prefixes_are_case_sensitive_and_disjoint_rules_remain():
-    rules = [{'action': {'type': 'Delete'}, 'condition': {'matchesPrefix': ['Trash/', 'assets/'], 'age': 10}}]
-    assert merge_trash_lifecycle(rules, 30) == rules + [trash_rule(30)]
+    rules = [{'action': {'type': 'Delete'}, 'condition': {'matchesPrefix': ['Trash/', 'Assets/'], 'age': 10}}]
+    assert merge_trash_lifecycle(rules, 30) == rules
 
 
 @pytest.mark.parametrize('days', [0, -1, True, '30', 1.5])
@@ -66,7 +69,7 @@ def test_legacy_none_does_not_read_or_create_lifecycle_configuration(monkeypatch
 
 
 def test_lifecycle_update_uses_read_metageneration_and_is_idempotent(monkeypatch):
-    state = BucketLifecycle('9223372036854775807', [])
+    state = BucketLifecycle('9223372036854775807', [trash_rule(30)])
     client = Mock()
     client.get_lifecycle.side_effect = lambda: state
     def update(rules, *, if_metageneration_match):
@@ -77,25 +80,25 @@ def test_lifecycle_update_uses_read_metageneration_and_is_idempotent(monkeypatch
     client.update_lifecycle.side_effect = update
     monkeypatch.setattr(module, 'RealGCS', Mock(return_value=client))
     bucket = Bucket('train', 'region', 'project')
-    assert bucket.ensure_trash_lifecycle(30).rules == [trash_rule(30)]
+    assert bucket.ensure_trash_lifecycle(30, remove_legacy=True).rules == []
     bucket.ensure_trash_lifecycle(30)
     assert client.update_lifecycle.call_count == 1
     assert client.close.call_count == 2
     assert bucket.trash_lifecycle_status(30).startswith('EXISTS')
-    assert bucket.trash_lifecycle_status(60).startswith('PARTIAL')
+    assert bucket.trash_lifecycle_status(60).startswith('EXISTS')
     assert client.update_lifecycle.call_count == 1
 
 
 def test_metageneration_conflict_is_not_overwritten_or_retried_unconditionally(monkeypatch):
     client = Mock()
-    client.get_lifecycle.return_value = BucketLifecycle('10', [])
+    client.get_lifecycle.return_value = BucketLifecycle('10', [trash_rule(30)])
     cause = RuntimeError('concurrent bucket metadata update')
     client.update_lifecycle.side_effect = PreconditionFailed('Bucket changed', phase='lifecycle', cause=cause)
     monkeypatch.setattr(module, 'RealGCS', Mock(return_value=client))
     with pytest.raises(PreconditionFailed) as failure:
-        Bucket('train', 'region', 'project').ensure_trash_lifecycle(30)
+        Bucket('train', 'region', 'project').ensure_trash_lifecycle(30, remove_legacy=True)
     assert failure.value.cause is cause
-    client.update_lifecycle.assert_called_once_with([trash_rule(30)], if_metageneration_match='10')
+    client.update_lifecycle.assert_called_once_with([], if_metageneration_match='10')
     client.close.assert_called_once()
 
 
@@ -105,7 +108,7 @@ def test_permission_error_retains_cause_and_closes_client(monkeypatch):
     client.get_lifecycle.side_effect = StoragePermissionDenied('Lifecycle permission denied', cause=cause)
     monkeypatch.setattr(module, 'RealGCS', Mock(return_value=client))
     with pytest.raises(StoragePermissionDenied) as failure:
-        Bucket('train', 'region', 'project').ensure_trash_lifecycle(30)
+        Bucket('train', 'region', 'project').ensure_trash_lifecycle(30, remove_legacy=True)
     assert failure.value.cause is cause
     client.update_lifecycle.assert_not_called()
     client.close.assert_called_once()

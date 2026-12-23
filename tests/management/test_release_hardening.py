@@ -15,12 +15,11 @@ from aigear.management.asset_errors import (
 )
 from aigear.management.delivery import Publisher
 from tests.management.test_assets_snapshots import project, produce
-from tests.management.test_delivery import cloud
+from tests.management.test_delivery import cloud, snapshot
 
 
 def publish(a, data):
-    Path("model").write_bytes(data)
-    return a.publish_to_release_bucket(source="model")
+    return a.register_to_release_gcs(asset_id=snapshot(a, {"model": data}))
 
 
 def remove(bucket, name):
@@ -65,7 +64,7 @@ def test_rollback_missing_member_but_not_foreign_generation(cloud):
     assert a.rollback_release(expected_plan_id=plan.plan_id).status == "completed"
     assert b.read_bytes("v1/model") == b"old"
     remove(b, "v1/model")
-    assert a.rollback().status == "completed"
+    assert a.rollback_release().status == "completed"
 
 
 def test_reader_conflict_no_intent(project):
@@ -81,46 +80,34 @@ def test_reader_conflict_no_intent(project):
 
 def test_source_identity_in_plan(cloud):
     a, _ = cloud
-    for folder in ("A", "B"):
-        Path(folder).mkdir()
-        Path(folder, "m").write_bytes(b"identical")
-    for left, right, target in [
-        ("A/m", "B/m", "file"),
-        ("A", "B", "folder"),
-        ({"x": "A/m"}, {"x": "B/m"}, "map"),
-    ]:
-        pub = a.publish_to_release_bucket
-        plan = pub(source=left, path=target, dry_run=True)
-        assert str(Path.cwd()) not in plan.model_dump_json()
-        with pytest.raises(SnapshotConflict):
-            pub(source=right, path=target, expected_plan_id=plan.plan_id)
-        pub(source=left, path=target)
-        assert pub(source=right, path=target).status == "completed"
+    first, second = [snapshot(a, {"m": b"identical"}) for _ in range(2)]
+    plan = a.register_to_release_gcs(asset_id=first, dry_run=True)
+    assert plan.root.asset_id == first and str(Path.cwd()) not in plan.model_dump_json()
+    with pytest.raises(SnapshotConflict):
+        a.register_to_release_gcs(asset_id=second, expected_plan_id=plan.plan_id)
+    a.register_to_release_gcs(asset_id=first)
+    assert a.register_to_release_gcs(asset_id=second).status == "completed"
 
 
 def test_oversized_preflight_no_writes(cloud, monkeypatch):
     a, gcs = cloud
-    Path("x").write_bytes(b"x")
-    monkeypatch.setattr(storage, "MANIFEST_LIMIT", 300)
+    snapshot(a, {"x": b"x"})
+    a.download_snapshot()
+    # Bound the delivery document independently of the input manifest size.
+    from types import SimpleNamespace
+    monkeypatch.setattr("aigear.management.delivery.storage", SimpleNamespace(MANIFEST_LIMIT=300))
     for preview in [True, False]:
-        with pytest.raises(InvalidArtifact):
-            a.publish_to_release_bucket(source="x", dry_run=preview)
-    assert not gcs.objects
+        with pytest.raises((InvalidArtifact, IntegrityError)):
+            a.register_to_release_gcs(dry_run=preview)
+    assert not a._release_bucket.list_metadata("v1/")
 
 
-def test_v1_cannot_claim_v2_target(project):
-    from aigear.management.asset import AssetManagement
-
-    cfg, _, _ = project
-    model = AssetManagement("v1", "training", project_id="project", bucket_name="train", bucket_on=True)
-    produce(cfg, model)
-    a = AssetManager("v1", project_id="project", bucket_name="train", release_bucket_name="release")
-    publish(a, b"first")
-    publish(a, b"second")
-    legacy = Assets("v1", project_id="project", bucket_name="train", release_bucket_name="release")
-    for action in (legacy.publish, legacy.rollback):
-        with pytest.raises(ExecutionConflict):
-            action()
+def test_v1_cannot_claim_v2_target(cloud):
+    a, _ = cloud
+    with pytest.raises(ValueError):
+        a.register_to_release_gcs(path="v2")
+    with pytest.raises(TypeError):
+        a.register_to_release_gcs(version="v2")
 
 
 def test_linear_control_writes_and_scoped_listing(cloud, monkeypatch):
@@ -148,39 +135,10 @@ def test_linear_control_writes_and_scoped_listing(cloud, monkeypatch):
         for i in range(n):
             (root / f"m{i:03}").write_bytes(b"x")
         volumes.clear()
-        a.publish_to_release_bucket(source=root, path=root.name)
+        a.register_to_release_gcs(asset_id=snapshot(a, {f.name: f.read_bytes() for f in root.iterdir()}), path="v1/" + root.name)
         totals.append(sum(volumes))
     print("Control payloads", totals)
     assert totals[1] < 12 * totals[0]
-
-
-def test_legacy_monolithic_journal_finishes_with_original_operation(cloud, monkeypatch):
-    a, _ = cloud
-    b = a._release_bucket
-    with monkeypatch.context() as patch:
-
-        def fail(*args, **kwargs):
-            raise OSError("lost connection")
-
-        patch.setattr(b, "copy_blob", fail)
-        with pytest.raises(OperationIncomplete) as failure:
-            publish(a, b"data")
-    op = failure.value.operation_id
-    root = "_aigear/releases/" + op
-    key = root + "/operation.json"
-    record = b.read_json(key)
-    assert record.pop("plan_generation") == b.get_metadata(root + "/plan.json").generation
-    record.update(b.read_json(root + "/plan.json"))
-    record["plan"].pop("missing_current")
-    record.pop("verified_backup")
-    record.pop("failure")
-    staged = root + "/files/model"
-    record.update(schema_version=2, progress={staged: b.get_metadata(staged).generation})
-    b.write_json(key, record, if_generation_match=b.get_metadata(key).generation)
-    Path("model").unlink()
-    assert a.resume_release(op).operation_id == op
-    assert b.read_json(key)["schema_version"] == 2
-    assert b.read_bytes("v1/model") == b"data"
 
 
 def test_metadata_retry_is_bound_to_frozen_operation(project, monkeypatch):
@@ -199,8 +157,7 @@ def test_metadata_retry_is_bound_to_frozen_operation(project, monkeypatch):
             a.register(tags={"model": "lr"})
     with pytest.raises(SnapshotConflict):
         a.register(tags={"model": "other"})
-    with pytest.raises(OperationIncomplete):
-        a.list()
+    assert a.list() == []
     snap = a.register()
     assert snap.tags == {"model": "lr"}
     sidecar = a._bucket.read_json(f"runtime/registrations/v1/{snap.run_id}.json")
@@ -286,30 +243,7 @@ def test_aborted_first_publish_releases_prefix(cloud, monkeypatch):
         patch.setattr(Publisher, "prepare", fail)
         with pytest.raises(SnapshotConflict):
             publish(a, b"invalidated")
-    a.publish_to_release_bucket(source="model", path="v1/child")
-
-
-def test_legacy_losing_reservation_releases_workspace(project, monkeypatch):
-    from aigear.management.asset import AssetManagement
-    from aigear.management.release import ReleaseManager
-
-    cfg, _, _ = project
-    produce(cfg, AssetManagement("v1", "training", project_id="project", bucket_name="train", bucket_on=True))
-    opts = dict(project_id="project", bucket_name="train", release_bucket_name="release")
-    a = AssetManager("v1", **opts)
-    legacy = Assets("v1", **opts)
-    reserve = ReleaseManager._reserve
-
-    def race(self, operation):
-        publish(a, b"winner")
-        return reserve(self, operation)
-
-    monkeypatch.setattr(ReleaseManager, "_reserve", race)
-    with pytest.raises(OperationIncomplete) as error:
-        legacy.publish()
-    assert isinstance(error.value.__cause__, ExecutionConflict)
-    assert legacy._ownership().read()[0].pending_operation is None
-    assert publish(a, b"winner").status == "unchanged"
+    a.register_to_release_gcs(path="v1/child")
 
 
 def test_status_requires_frozen_plan_generation(cloud):

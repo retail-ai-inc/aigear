@@ -19,12 +19,13 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     monkeypatch.setattr(asset_runtime, 'training_bucket', lambda *args: source)
     feature = asset.AssetManagement('v1', 'feature', bucket_name='train')
     model = asset.AssetManagement('v1', 'training', bucket_name='train')
-    assets = Assets._from_bucket('v1', source)
+    assets = asset.AssetManager("v1", project_id=source.project_id, bucket_name="train")
+    assets._client = source
     assets._release_client, assets._release_name = release, str(release.bucket_name)
     config = SimpleNamespace(gcp=SimpleNamespace(bucket=SimpleNamespace(train_bucket=SimpleNamespace(bucket_name='train'))))
     ownership = RunOwnership(source, 'v1')
     from datetime import datetime, timezone
-    initial = ownership.acquire('cloud-checkpoint', datetime.now(timezone.utc))
+    initial = ownership.acquire('cloud-checkpoint', datetime.now(timezone.utc), requested_steps=['preprocessing','training'])
     source.write_bytes('v1/training/legacy.bin', b'legacy-layout')
 
     def save(manager, name, version):
@@ -66,17 +67,18 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     plan = assets.retire(1, dry_run=True)
     assert plan.planned[0].run_id == initial.run_id and plan.retired == []
     assets.retire(1)
-    assert assets.get(initial.run_id).location == 'trash'
+    assert next(x for x in assets.list(include_trash=True) if x.run_id == initial.run_id).location == 'trash'
     assets.restore(initial.run_id, target='assets')
     assert assets.get(initial.run_id).registered_at == first.registered_at
     assets.retire(1)
+    assets.restore(initial.run_id)
     assets.restore(initial.run_id, target='running')
     restored = ownership.read()[0]
     assert restored.last_run_id is None and restored.latest_run_started_at == before.latest_run_started_at
     with pytest.raises(ExecutionConflict): ownership.acquire(initial.run_id, initial.run_started_at)
     assert json.loads(feature.download('scaler.json').read_bytes())['version'] == 1
     assert json.loads(model.download('model.json').read_bytes())['version'] == 1
-    first_release = assets.publish(extra_files=['feature/scaler.json'])
+    first_release = assets.register_to_release_gcs(asset_id=initial.run_id, extra_files=['feature/scaler.json'])
     def consume():
         bundle = read_release(release, 'v1')
         return (json.loads(bundle.files['model.json'])['version'], json.loads(bundle.files['scaler.json'])['version'])
@@ -84,14 +86,15 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     assert current == (1, 1)
     assert {file.producer_run_id for file in first_release.files} == {initial.run_id}
     local_pair(3)
-    assets.publish(extra_files=['feature/scaler.json'])
+    third = assets.register()
+    assets.register_to_release_gcs(asset_id=third.run_id, extra_files=['feature/scaler.json'])
     current = consume()
     assert current == (3, 3)
     backup_version = release.get_metadata('backup/v1/manifest.json').generation
-    assets.rollback()
+    assets.rollback_release()
     current = consume()
     assert current == (1, 1)
     assert release.get_metadata('backup/v1/manifest.json').generation == backup_version
     assert source.read_bytes('v1/training/legacy.bin') == b'legacy-layout'
-    assert [value.run_id for value in assets.list()] == [newer.run_id]
+    assert [value.run_id for value in assets.list()] == [third.run_id, newer.run_id, first.run_id]
     assert source.get_lifecycle().rules == []  # Asset operations never configure infra rules.

@@ -12,16 +12,17 @@ def test_publish_backup_and_rollback_use_same_cross_bucket_backend_contract(stor
     monkeypatch.setattr(asset, 'RealGCS', lambda *args: source)
     monkeypatch.setattr(asset_runtime, 'training_bucket', lambda *args: source)
     manager = asset.AssetManagement('v1', 'training', bucket_name='train')
-    assets = Assets._from_bucket('v1', source)
+    assets = asset.AssetManager("v1", project_id=source.project_id, bucket_name="train")
+    assets._client = source
     assets._release_client, assets._release_name = release, str(release.bucket_name)
     for content in [b'one', b'two']:
         with asset_runtime.workflow_step('v1', 'training', SimpleNamespace()):
             manager.get_local_path('model').write_bytes(content); manager.upload('model')
-        assets.publish()
+        assets.register_to_release_gcs(asset_id=assets.register().asset_id)
     assert release.read_bytes('v1/model') == b'two'
     assert release.read_bytes('backup/v1/model') == b'one'
     backup_generation = release.get_metadata('backup/v1/manifest.json').generation
-    assets.rollback()
+    assets.rollback_release()
     assert release.read_bytes('v1/model') == b'one'
     assert release.get_metadata('backup/v1/manifest.json').generation == backup_generation
     bundle = read_release(release, 'v1')

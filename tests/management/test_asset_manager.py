@@ -46,12 +46,12 @@ def test_switch_is_pure(config, tmp_path):
     for members in ({}, {"A": "x", "B": "x"}):
         with pytest.raises(ValueError):
             AssetManager.from_config("v1", asset_type_enum=StrEnum("Bad", members))
-    for op in (manager.publish, manager.rollback_release, lambda: manager.restore("r"), lambda: manager.retire(1)):
+    for op in (manager.register_to_release_gcs, manager.rollback_release, lambda: manager.restore("r"), lambda: manager.retire(1)):
         result = op()
         assert result.status is AssetActionStatus.SKIPPED and result.reason == "local_mode"
         assert result.release_uri is None
     with pytest.raises(ValueError):
-        manager.publish(extra_files=["training/../x"])
+        manager.register_to_release_gcs(extra_files=["training/../x"])
     assert not list(tmp_path.iterdir())
 
 
@@ -60,7 +60,7 @@ def test_local_space_and_provenance(config, tmp_path):
     scopes = [manager.switch(k) for k in Custom]
     assert scopes[0].manager._bucket is scopes[1].manager._bucket
     for i in range(10):
-        with workflow_step("v1", "transform", config):
+        with workflow_step("v1", "transform", config, training_step="transform"):
             for j, scope in enumerate(scopes):
                 path = scope.get_local_path("nested/x")
                 path.write_bytes(bytes([i, j]))
@@ -92,7 +92,7 @@ def test_cloud_streams_each_time_and_releases_group(config, monkeypatch):
     config.gcp.bucket.on = True
     with AssetManager.from_config("v1") as manager:
         scope = manager.switch(AssetType.TRAINING)
-        with workflow_step("v1", "fit", config):
+        with workflow_step("v1", "fit", config, training_step="fit"):
             path = scope.get_local_path("x")
             path.write_bytes(b"model")
             assert scope.upload("x") == "gs://train/running/v1/training/x"
@@ -110,7 +110,8 @@ def test_cloud_streams_each_time_and_releases_group(config, monkeypatch):
         path.write_bytes(b"bad")
         assert scope.download("x").read_bytes() == b"model"
         assert calls == [scope.get_metadata("x").generation] * 2
-        assert manager.publish_to_release_bucket().status == "completed"
+        manager.register()
+        assert manager.register_to_release_gcs().status == "completed"
         with read_release_files(manager._release_bucket, "v1") as group:
             assert group.files["x"].read_bytes() == b"model"
         assert not group.files["x"].exists()
@@ -130,7 +131,7 @@ def test_legacy_contracts_and_offline_import(config, tmp_path, monkeypatch):
     old = LocalGCSMock(None, tmp_path / "asset/buckets/train")
     for key, sample in samples.items():
         parsed = classes[sample["manifest_type"]].from_json(json.dumps(sample))
-        assert json.loads(parsed.to_json()) == sample
+        assert json.loads(parsed.model_dump_json(exclude_unset=True)) == sample
         if key == "pending" or sample["manifest_type"] == "release":
             continue
         for obj in parsed.committed_files():
@@ -155,7 +156,8 @@ def test_legacy_contracts_and_offline_import(config, tmp_path, monkeypatch):
             migrate_local_assets("train", "v1")
     assert migrate_local_assets("train", "v1") == 2
     assets = AssetManager.from_config("v1", asset_type_enum=Custom)
-    assert len(assets.list()) == 2
+    with pytest.raises(SnapshotConflict, match="Missing reference state"):
+        assets.list()
     assert assets.switch("feature").download("nested/feature.bin").read_bytes() == b"\x02"
     assert not assets.switch("features").exists("nested/feature.bin")
     with pytest.raises(SnapshotConflict):
@@ -166,7 +168,7 @@ def test_failed_registration_preserves_prior_backup(config, monkeypatch):
     manager = AssetManager.from_config("v1")
     scope = manager.switch("metrics")
     for i in range(2):
-        with workflow_step("v1", "score", config):
+        with workflow_step("v1", "score", config, training_step="score"):
             for name in ("a", "b"):
                 scope.get_local_path(name).write_bytes(bytes([i]))
                 scope.upload(name)
@@ -222,7 +224,7 @@ def test_custom_category_lifecycle_without_enum(config, monkeypatch):
     plain = Assets("v1", bucket_name="train", bucket_on=True, project_id="project")
     for i in range(2):
         with AssetManager.from_config("v1", asset_type_enum=Custom) as manager:
-            with workflow_step("v1", "arbitrary", config):
+            with workflow_step("v1", "arbitrary", config, training_step="arbitrary"):
                 scope = manager.switch(Custom.OTHER)
                 scope.get_local_path("x").write_bytes(bytes([i]))
                 scope.upload("x")
@@ -231,6 +233,7 @@ def test_custom_category_lifecycle_without_enum(config, monkeypatch):
             first = record.run_id
     assert len(plain.list()) == 2
     assert len(plain.retire(1).retired) == 1
+    plain.restore(first)
     assert plain.restore(first, target="running").status == "completed"
     assert plain._bucket.read_bytes("running/v1/explanation/x") == bytes([0])
 
@@ -307,7 +310,7 @@ def test_process_exit_before_sqlite_commit(config, tmp_path, operation):
 
     manager = AssetManager.from_config("v1")
     scope = manager.switch("training")
-    with workflow_step("v1", "fit", config):
+    with workflow_step("v1", "fit", config, training_step="fit"):
         scope.get_local_path("model").write_bytes(b"payload")
         scope.upload("model")
     script = """
@@ -397,3 +400,142 @@ def test_multi_file_session_releases_one_token_even_on_error(config, monkeypatch
             raise ValueError("decode")
     assert calls == [(calls[0][0], True), (calls[0][0], False)]
     assert manager._ownership().read()[0].reader_tokens == []
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_cross_version_lineage_and_registration(config, monkeypatch, cloud):
+    from aigear import AssetLocation
+    from aigear.common.asset_runtime import run_local_pipeline
+    if cloud:
+        GCSService(monkeypatch)
+        config.gcp.bucket.on = True
+    with AssetManager.from_config("v1") as first, AssetManager.from_config("v2") as second:
+        features = first.switch(AssetType.FEATURES)
+        roots = []
+        for data in (b"earlier", b"later"):
+            with workflow_step("v1", "training", config):
+                features.get_local_path("x").write_bytes(data)
+                features.upload("x")
+            roots.append(first.register().asset_id)
+        model = second.switch(AssetType.TRAINING)
+        reader = second.switch(AssetType.FEATURES)
+        def execute(step):
+            if step == "training":
+                options = dict(source=AssetLocation.ASSETS, version="v1")
+                latest = reader.download("x", **options)
+                other = reader.download("x", **options, asset_id=roots[0])
+                assert latest.read_bytes() == b"later"
+                assert other.read_bytes() == b"earlier"
+                other.write_bytes(b"changed")
+                assert reader.download("x", **options, asset_id=roots[0]).read_bytes() == b"earlier"
+                assert second.download_snapshot(version="v1").asset_id == roots[1]
+                model.get_local_path("model").write_bytes(b"result")
+                model.upload("model")
+            elif step == "register":
+                assert second.register().sealed
+            else:
+                assert model.download("model", source=AssetLocation.ASSETS).read_bytes() == b"result"
+        run_local_pipeline("v2", config, ["training", "register", "evaluate"], execute)
+        _, snap = second._snapshots()[0]
+        assert [i.asset_id for i in snap.steps["training"].inputs] == roots[::-1]
+        assert [o.path for o in snap.committed_files()] == ["training/model"]
+        if cloud:
+            assert not first.retire(1, dry_run=True).planned
+
+
+def test_qualified_upstream_first_and_default_root(config, monkeypatch):
+    from aigear import AssetLocation
+    from aigear.management.asset_errors import InvalidArtifact
+    GCSService(monkeypatch)
+    config.gcp.bucket.on = True
+    with AssetManager.from_config("v1") as first, AssetManager.from_config("v2") as second:
+        roots = []
+        for payload in (b"a", b"b"):
+            with workflow_step("v1", "training", config):
+                scope = first.switch("features")
+                for path in ["x", "a-scaler"]:
+                    scope.get_local_path(path).write_bytes(payload)
+                    scope.upload(path)
+            roots.append(first.register().asset_id)
+        with workflow_step("v2", "training", config):
+            for run in roots:
+                second.switch("features").download("x", source=AssetLocation.ASSETS, version="v1", asset_id=run)
+            model = second.switch("training")
+            model.get_local_path("z-model").write_bytes(b"model")
+            model.upload("z-model")
+        root = second.register()
+        with pytest.raises(InvalidArtifact):
+            second.register_to_release_gcs(extra_files=["features/a-scaler"], dry_run=True)
+        options = dict(extra_files=[dict(path="features/a-scaler", version="v1", asset_id=roots[0])])
+        plan = second.register_to_release_gcs(**options, dry_run=True)
+        assert plan.root.asset_id == root.asset_id and plan.root.version == "v2"
+        assert plan.files[0].source.snapshot_id == roots[0]
+        result = second.register_to_release_gcs(**options, expected_plan_id=plan.plan_id)
+        assert second.register_to_release_gcs(**options).operation_id == result.operation_id
+        with second.read_release_files() as group:
+            assert group.manifest.root == plan.root
+            assert group.files["a-scaler"].read_bytes() == b"a"
+            assert group.files["z-model"].read_bytes() == b"model"
+
+
+def test_shards_one_selection_and_holder(config, monkeypatch):
+    from aigear import AssetLocation
+    from aigear.management.lineage import reference
+    from time import perf_counter
+    from tracemalloc import start, get_traced_memory, stop
+    config.gcp.bucket.on = True
+    service = GCSService(monkeypatch)
+    with AssetManager.from_config("v1") as manager:
+        scope = manager.switch("training")
+        with workflow_step("v1", "training", config):
+            for index in range(100):
+                scope.get_local_path(str(index)).write_bytes(bytes([index]))
+                scope.upload(str(index))
+        root = manager.register()
+        calls = []
+        original = Assets._logical_snapshots
+        def count(self):
+            calls.append(self.pipeline_version)
+            return original(self)
+        monkeypatch.setattr(Assets, "_logical_snapshots", count)
+        start()
+        before = len(service.requests)
+        begin = perf_counter()
+        for index in range(100):
+            assert scope.download(str(index), source=AssetLocation.ASSETS).read_bytes() == bytes([index])
+            if not index:
+                first = perf_counter() - begin
+        _, peak = get_traced_memory()
+        stop()
+        print("shards", len(service.requests)-before, "first seconds", first, "peak", peak)
+        assert calls == ["v1"]
+        assert len(reference(manager._bucket, "v1", root.asset_id)["holders"]) == 1
+    assert not reference(manager._bucket, "v1", root.asset_id)["holders"]
+
+
+def test_ten_layers_retain_direct_edges_only(config, monkeypatch):
+    from aigear import AssetLocation
+    from aigear.management.lineage import reference
+    config.gcp.bucket.on = True
+    GCSService(monkeypatch)
+    with AssetManager.from_config("v1") as assets:
+        scope = assets.switch("training")
+        sizes = []
+        ids = []
+        for i in range(10):
+            with workflow_step("v1", "training", config):
+                if i:
+                    assert scope.download(str(i-1), source=AssetLocation.ASSETS).read_bytes() == bytes([i-1])
+                scope.get_local_path(str(i)).write_bytes(bytes([i]))
+                scope.upload(str(i))
+            snap = assets.register()
+            ids.append(snap.asset_id)
+            meta, fixed = next(row for row in assets._snapshots() if row[1].run_id == snap.asset_id)
+            sizes.append(meta.size)
+            assert len(fixed.steps["training"].inputs) == int(i > 0)
+            assert sum(item.size for item in fixed.committed_files()) == 1
+        assert [record["run_id"] for record in assets.lineage()] == ids
+        assert not assets.retire(1, dry_run=True).planned
+        assert max(sizes[1:]) < 2 * min(sizes[1:])
+        assert "snapshot/v1/" + ids[1] in reference(assets._bucket, "v1", ids[0])["holders"]
+        print("manifest sizes", sizes)

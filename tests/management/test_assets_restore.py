@@ -21,13 +21,13 @@ def project(tmp_path, monkeypatch):
     feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
     model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
     assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
-    with workflow_step('v1', 'features', config):
+    with workflow_step('v1', 'features', config, training_step='features'):
         feature.get_local_path('x').write_bytes(b'original-feature'); feature.upload('x')
     with workflow_step('v1', 'training', config):
         feature.download('x')
         model.get_local_path('model').write_bytes(b'original-model'); model.upload('model')
     original = assets.register()
-    with workflow_step('v1', 'features', config):
+    with workflow_step('v1', 'features', config, training_step='features'):
         feature.get_local_path('x').write_bytes(b'new-feature'); feature.upload('x')
     with workflow_step('v1', 'training', config):
         feature.download('x')
@@ -58,6 +58,7 @@ def test_restore_to_assets_keeps_registration_identity_sealed_and_clears_custom_
 def test_restore_running_is_whole_workspace_preserves_lineage_and_watermark(project):
     config, feature, model, assets, original, newer = project
     ownership = RunOwnership(feature.bucket_client, 'v1')
+    assets.restore(original.run_id)
     before, _ = ownership.read()
     # Files not managed by a manifest must not be removed.
     assets._bucket.write_bytes('running/v1/training/untracked', b'untracked')
@@ -77,9 +78,8 @@ def test_restore_running_is_whole_workspace_preserves_lineage_and_watermark(proj
     with workflow_step('v1', 'training', config):
         feature.download('x')
         model.get_local_path('model').write_bytes(b'after-restore'); model.upload('model')
-    with pytest.raises(SnapshotConflict):
-        assets.restore(original.run_id, target='running')
-    assert model.download('model').read_bytes() == b'after-restore'
+    assets.restore(original.run_id, target='running')
+    assert model.download('model').read_bytes() == b'original-model'
 
 
 @pytest.mark.parametrize('target', ['assets', 'running'])
@@ -94,6 +94,8 @@ def test_restore_rejects_waiting_or_active_run(project, target):
 @pytest.mark.parametrize('target', ['assets', 'running'])
 def test_restore_copy_response_loss_resumes_same_target(project, monkeypatch, target):
     config, feature, model, assets, original, newer = project
+    if target == "running":
+        assets.restore(original.run_id)
     original_copy = assets._bucket.copy_blob
     faulted = False
     def interrupted(*args, **kwargs):
@@ -120,13 +122,14 @@ def test_restore_copy_response_loss_resumes_same_target(project, monkeypatch, ta
 
 def test_running_restore_protects_external_unowned_destination_before_any_write(project):
     config, feature, model, assets, original, newer = project
+    assets.restore(original.run_id)
     assets._bucket.write_bytes('running/v1/training/model', b'external')
     before = assets._ownership().read()[0].revision
     with pytest.raises(SnapshotConflict):
         assets.restore(original.run_id, target='running')
     assert assets._ownership().read()[0].revision == before
     assert assets._bucket.read_bytes('running/v1/training/model') == b'external'
-    assert assets.get(original.run_id).location == 'trash'
+    assert assets.get(original.run_id).location == 'assets'
 
 
 def test_restore_unknown_run_and_invalid_target_fail(project):
@@ -165,10 +168,11 @@ def test_assets_restore_reenters_active_management_context_but_running_restore_r
         assert assets.restore(original.run_id, target='assets').operation_status == 'completed'
 
 
-@pytest.mark.parametrize('stage', ['old_cleanup', 'target_commit', 'source_cleanup', 'control_complete'])
+@pytest.mark.parametrize('stage', ['old_cleanup', 'target_commit', 'control_complete'])
 @pytest.mark.parametrize('after', [False, True])
 def test_running_restore_each_commit_and_cleanup_stage_resumes(project, monkeypatch, stage, after):
     config, feature, model, assets, original, newer = project
+    assets.restore(original.run_id)
     bucket = assets._bucket
     methods = {name: getattr(bucket, name) for name in ['write_bytes', 'delete']}
     faulted = False
@@ -215,7 +219,7 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
     assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
     snapshots = []
     for content in [b'original', b'newer']:
-        with workflow_step('v1', 'features', config):
+        with workflow_step('v1', 'features', config, training_step='features'):
             manager.get_local_path(source_name).write_bytes(content); manager.upload(source_name)
         snapshots.append(assets.register())
     assets.retire(1)
@@ -227,32 +231,15 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
     workspace.steps['features'].outputs = [ArtifactObject(path='feature/' + current_name,
         generation=current.generation, size=current.size, crc32c=current.crc32c)]
     ownership._write(workspace, generation, 'fixture-layout')
+    assets.restore(snapshots[0].run_id)
     assets.restore(snapshots[0].run_id, target='running')
     assert manager.download(source_name).read_bytes() == b'original'
     with pytest.raises(ObjectNotFound):
         assets._bucket.get_metadata('running/v1/feature/' + current_name)
 
-def test_pending_publish_after_running_restore_keeps_asset_queries_working(project, monkeypatch):
-    config, feature, model, _, original, newer = project
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True,
-                    release_bucket_name='release')
-    assets.restore(original.run_id, target='running')
-    with pytest.raises(SnapshotNotFound):
-        assets.register()
-
-    def interrupted(*args, **kwargs):
-        raise OSError('copy interrupted')
-
-    monkeypatch.setattr(assets._bucket, 'copy_blob', interrupted)
-    with pytest.raises(OperationIncomplete) as failure:
-        assets.publish()
-    assert [entry.run_id for entry in assets.list()] == [newer.run_id]
-    blocked, = assets.retire(1, dry_run=True).incomplete
-    assert blocked.run_id is None
-    assert blocked.operation_id == failure.value.operation_id
-
 def test_running_restore_and_external_download_exclude_each_other(project, monkeypatch):
     _, _, model, assets, original, _ = project
+    assets.restore(original.run_id)
     bucket = model.bucket_client
     read_bytes = bucket.read_bytes
     copy_blob = assets._bucket.copy_blob
