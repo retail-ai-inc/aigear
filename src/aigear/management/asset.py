@@ -64,7 +64,7 @@ class _FileIO:
         valid_step(manifest, name, self._client_io, workspace_prefix(self.pipeline_version))
         output = next(o for o in step.outputs if o.path == path)
         source = ManagedInput(run_id=step.producer_run_id, step_name=name, step_revision=step.producer_step_revision,
-                              artifact=path, observed_object=ObjectVersion(key=self.get_bucket_blob(file_name), generation=output.generation))
+                              artifact=path, size=output.size, crc32c=output.crc32c, observed_object=ObjectVersion(key=self.get_bucket_blob(file_name), generation=output.generation))
         return output, source, context
 
     @staticmethod
@@ -127,7 +127,6 @@ class _FileIO:
     def _copy(self, source_file_name: str, destination_file_name: str) -> str:
         context = self._context()
         output, source, _ = self._source(source_file_name)
-        self._record(context, source)
         intent = prepare_write(context, self._path(destination_file_name))
         meta = self._client_io.copy_blob(source.observed_object.key, self.get_bucket_blob(destination_file_name),
             source_generation=output.generation, if_generation_match=intent.expected_generation,
@@ -135,6 +134,7 @@ class _FileIO:
         if (meta.size, meta.crc32c) != (output.size, output.crc32c):
             raise IntegrityError("Copy checksum differs", phase="copy")
         finish_write(context, intent, meta)
+        self._record(context, source)
         return self._address(destination_file_name)
 
     def get_local_path(self, local_file_name: str) -> Path:
@@ -215,6 +215,11 @@ class AssetManagement(_FileIO):
         self._copy(source_file_name, destination_file_name)
 
 
+class AssetLocation(StrEnum):
+    RUNNING = "running"
+    ASSETS = "assets"
+
+
 class AssetType(StrEnum):
     DATASET = "dataset"
     FEATURES = "features"
@@ -261,22 +266,26 @@ class AssetManager(Assets, Generic[T]):
                 raise IntegrityError("Unexpected release pipeline")
             yield group
 
-    def publish_to_release_bucket(self, *, path=None, extra_files=None, source=None,
-                                  snapshot_id=None, primary_type=None, dry_run=False, expected_plan_id=None):
+    def register_to_release_gcs(self, *, asset_id=None, extra_files=None, path=None,
+                                dry_run=False, expected_plan_id=None):
+        from .lineage import select
         from .release import publication_extras
-        from .release_sources import check_source
-        from .asset_paths import identifier
-        if source is not None:
-            if any(x is not None for x in (snapshot_id, primary_type, extra_files)):
-                raise ValueError("External sources cannot use a workspace selection")
-            kind = check_source(source)
-        else:
-            kind = "workspace" if snapshot_id is None else "snapshot"
-            if snapshot_id is not None:
-                identifier(snapshot_id)
-        primary = "training" if primary_type is None else category_segment(primary_type)
+        from .asset_paths import release_prefix
+        if release_prefix(self.pipeline_version, path).split("/")[0] != self.pipeline_version:
+            raise ValueError("Release target must belong to the manager version")
         extras = publication_extras(extra_files)
-        return self._deliver(path, kind, source, snapshot_id, primary, extras, dry_run, expected_plan_id)
+        if self.bucket_on:
+            context = active_context(required=False)
+            if context and not dry_run:
+                pending = context.current()[0].pending_step
+                if pending.writes_started:
+                    raise InvalidArtifact("Finish output tasks before release")
+                if pending.delivery_operation:
+                    return self._operation(pending.delivery_operation, resume=True,
+                        selection=(release_prefix(self.pipeline_version, path), asset_id, extras, expected_plan_id))
+            _, root, _ = select(self, self.pipeline_version, asset_id, preview=dry_run)
+            asset_id = root.run_id
+        return self._deliver(path, "snapshot", None, asset_id, "training", extras, dry_run, expected_plan_id)
 
     def rollback_release(self, *, path=None, dry_run=False, expected_plan_id=None):
         return self._deliver(path, "rollback", None, None, None, [], dry_run, expected_plan_id)
@@ -286,38 +295,27 @@ class AssetManager(Assets, Generic[T]):
         from .delivery import Publisher
         from .release_plan import ReleasePlan
         prefix = release_prefix(self.pipeline_version, path)
+        if prefix.split("/")[0] != self.pipeline_version:
+            raise ValueError("Release target must belong to the manager version")
         if not self.bucket_on:
             skipped = self._skip("rollback" if kind == "rollback" else "publish", dry_run=dry_run)
             if dry_run:
                 return ReleasePlan(pipeline_version=self.pipeline_version, target=prefix, source_type=kind,
                                    status="skipped", reason="local_mode")
             return skipped
-        if kind == "rollback" and not dry_run and expected is None:
-            from .release import _read
-            from .manifest import ReleaseManifest
-            _, current = _read(self._release_bucket, prefix + "/manifest.json")
-            if isinstance(current, ReleaseManifest) and current.pending_operation:
-                return super().rollback_release(path=path)
-        if kind == "workspace" and not dry_run and expected is None and primary == "training":
-            pending = self._ownership().read()[0].pending_operation
-            if pending and pending.kind == "publish":
-                return super().publish_to_release_bucket(path=path, extra_files=extras)
         with Publisher(self, path) as publisher:
             return publisher.run(kind, source, snapshot_id, primary, extras, dry_run, expected)
 
     def release_status(self, operation_id):
         return self._operation(operation_id)
 
-    def resume_release(self, operation_id, *, source=None, confirm_stopped=None):
-        return self._operation(operation_id, resume=True, source=source, confirm_stopped=confirm_stopped)
+    def resume_release(self, operation_id, *, confirm_stopped=None):
+        return self._operation(operation_id, resume=True, confirm_stopped=confirm_stopped)
 
     def _operation(self, operation_id, **options):
         from .asset_paths import identifier
         from .delivery import Publisher
-        from .release_sources import check_source
         identifier(operation_id)
-        if options.get("source") is not None:
-            check_source(options["source"])
         if not self.bucket_on:
             return self._skip("resume" if options else "status")
         with Publisher(self) as publisher:
@@ -330,6 +328,8 @@ class AssetManager(Assets, Generic[T]):
         self._values = frozenset(category_segment(m.value) for m in members.values())
         if not members or len(members) != len(self._values):
             raise InvalidAssetTypeError("Expected a nonempty enum without aliases")
+        from .lineage import Selection
+        self.selection = Selection()
         self._reader = local()
         self._enum = asset_type_enum
         self._work = None
@@ -385,7 +385,24 @@ class AssetManager(Assets, Generic[T]):
             finally:
                 self._reader.active = False
 
+    def release_stopped_reader(self, asset_id, holder, *, version=None, confirm_stopped):
+        from .lineage import reference
+        if not holder.startswith("reader/") or not confirm_stopped(holder):
+            raise ExecutionConflict("Reader stop not confirmed")
+        return reference(self._bucket, version or self.pipeline_version, asset_id, remove=holder)
+
+    def lineage(self, *, version=None, asset_id=None):
+        from .lineage import select, trace
+        meta, snapshot, _ = select(self, version, asset_id)
+        return trace(self._bucket, meta, snapshot)
+
+    def download_snapshot(self, *, version=None, asset_id=None):
+        from .lineage import select
+        meta, snapshot, info = select(self, version, asset_id)
+        return info.model_copy(update={"generation": meta.generation})
+
     def close(self):
+        self.selection.close()
         if self._work:
             self._work.cleanup()
             self._work = None
@@ -404,6 +421,14 @@ class AssetManager(Assets, Generic[T]):
 class AssetScope(_FileIO, Generic[T]):
     manager: AssetManager[T]
     data_type: str
+
+    def download(self, file_name, *, source=AssetLocation.RUNNING, version=None, asset_id=None):
+        if AssetLocation(source) == AssetLocation.RUNNING:
+            if version is not None or asset_id is not None:
+                raise ValueError("Running reads cannot select a snapshot")
+            return super().download(file_name)
+        from .lineage import download
+        return download(self, self._path(file_name), version, asset_id)
 
     def __post_init__(self):
         object.__setattr__(self, "data_type", self.manager._resolve(self.data_type))

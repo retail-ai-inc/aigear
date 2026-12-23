@@ -61,12 +61,31 @@ class ProductionIdentity(Contract):
 
 
 class ManagedInput(Contract):
+    size: Optional[Counter] = None
+    crc32c: Optional[Text] = None
     kind: Literal["managed"] = "managed"
     run_id: Identifier
     step_name: Text
     step_revision: Text
     artifact: ArtifactPath
     observed_object: ObjectVersion
+
+
+class SnapshotInput(ProductionIdentity):
+    physical_version: Identifier
+    physical_asset_id: Identifier
+    physical_generation: Generation
+    root_key: ObjectKey
+    kind: Literal["snapshot"] = "snapshot"
+    version: Identifier
+    asset_id: Identifier
+    manifest_generation: Generation
+    step_name: Text
+    artifact: ArtifactPath
+    observed_object: ObjectVersion
+    size: Counter
+    crc32c: Text
+    default_selection: bool
 
 
 class ExternalInput(Contract):
@@ -78,7 +97,7 @@ class ExternalInput(Contract):
     version: Optional[Text] = None
 
 
-Input = Annotated[Union[ManagedInput, ExternalInput], Field(discriminator="kind")]
+Input = Annotated[Union[ManagedInput, SnapshotInput, ExternalInput], Field(discriminator="kind")]
 
 
 def _unique(values, description):
@@ -106,13 +125,25 @@ class StepRecord(Contract):
         return self
 
 
+class ReferenceIntent(Contract):
+    version: Identifier
+    asset_id: Identifier
+    holder: Text
+
+
 class Execution(Contract):
+    reference_cleanup: List[ReferenceIntent] = Field(default_factory=list)
+    retry_defaults: Dict[Identifier, Identifier] = Field(default_factory=dict)
+    delivery_operations: Dict[Text, Identifier] = Field(default_factory=dict)
     run_id: Identifier
     run_started_at: UTCTime
     owner_token: Text
     status: Literal["running", "waiting", "succeeded", "failed", "finalizing"]
     current_step: Optional[Text] = None
     step_attempt_token: Optional[Text] = None
+    requested_steps: Optional[List[Text]] = None
+    training_step: Text = "training"
+    output_steps: List[Text] = Field(default_factory=list)
     expected_steps: List[Text] = Field(default_factory=list)
     committed_steps: List[Text] = Field(default_factory=list)
     # A dispatch can be redelivered, but only one process may claim its attempt.
@@ -126,6 +157,13 @@ class Execution(Contract):
     def validate_attempt(self):
         if (self.current_step is None) != (self.step_attempt_token is None):
             raise ValueError("Current step and attempt token must be recorded together")
+        _unique(self.output_steps, "output steps")
+        if not set(self.output_steps).issubset(self.committed_steps):
+            raise ValueError("Uncommitted output steps")
+        if self.requested_steps is not None:
+            _unique(self.requested_steps, "requested steps")
+            if self.committed_steps != self.requested_steps[:len(self.committed_steps)]:
+                raise ValueError("Invalid execution prefix")
         _unique(self.expected_steps, "expected execution steps")
         _unique(self.committed_steps, "committed execution steps")
         return self
@@ -138,6 +176,9 @@ class PendingWrite(Contract):
 
 
 class PendingStep(Contract):
+    production_revision: Optional[Identifier] = None
+    reference_intents: List[ReferenceIntent] = Field(default_factory=list)
+    delivery_operation: Optional[Identifier] = None
     run_id: Identifier
     step_name: Text
     step_attempt_token: Text
@@ -181,7 +222,7 @@ class PendingOperation(Contract):
     operation_id: Text
     progress_revision: Counter = 0
     executor_token: Optional[Identifier] = None
-    kind: Literal["register", "seal", "retire", "restore", "publish", "rollback"]
+    kind: Literal["purge", "register", "seal", "retire", "restore", "publish", "rollback"]
     phase: Text
     source: FixedManifest
     # Prior workspace/release/backup content needed for cleanup and recovery.
@@ -344,6 +385,8 @@ class WorkspaceManifest(Manifest):
 
     @model_validator(mode="after")
     def validate_run_context(self):
+        if self.runtime and self.execution and self.execution.requested_steps is not None:
+            raise ValueError("Duplicate execution plan")
         if (self.schema_version == 2) != (self.runtime is not None):
             raise ValueError("Workspace version and runtime plan disagree")
         if self.runtime:
@@ -354,8 +397,8 @@ class WorkspaceManifest(Manifest):
             if not self.execution or self.execution.committed_steps != plan.requested_steps[:len(self.execution.committed_steps)]:
                 raise ValueError("Invalid execution prefix")
             if (plan.scope == "full" and isinstance(plan.executor, ProcessIdentity)
-                    and self.execution.expected_steps != plan.requested_steps):
-                raise ValueError("Full plan must match expected steps")
+                    and not set(plan.requested_steps).issubset(self.execution.expected_steps)):
+                raise ValueError("Requested steps must belong to project configuration")
             run = self.execution
             if run.status == "running" and self.pending_step is None:
                 raise ValueError("Running attempt has no pending step")
@@ -395,6 +438,8 @@ class WorkspaceManifest(Manifest):
 
 
 class SnapshotManifest(Manifest):
+    metadata_required: bool = False
+    sealed_at: Optional[UTCTime] = None
     manifest_type: Literal["snapshot"] = "snapshot"
     run_id: Identifier
     run_started_at: UTCTime
@@ -504,6 +549,18 @@ class ActionResult(Contract):
 
 
 class SnapshotInfo(ActionResult):
+    generation: Optional[Generation] = None
+    sealed_at: Optional[UTCTime] = None
+    members: tuple[ArtifactPath, ...] = ()
+
+    @property
+    def version(self):
+        return self.pipeline_version
+
+    @property
+    def asset_id(self):
+        return self.run_id
+
     description: str = ""
     metrics: Dict[str, int | float] = Field(default_factory=dict)
     tags: Dict[str, str] = Field(default_factory=dict)
@@ -531,6 +588,8 @@ class SnapshotInfo(ActionResult):
 
 
 class RetirementItem(Contract):
+    owned_bytes: Counter = 0
+    holders: List[Text] = Field(default_factory=list)
     run_id: Optional[Identifier] = None
     uri: Text
     reason: Text

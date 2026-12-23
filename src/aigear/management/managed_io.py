@@ -35,7 +35,7 @@ def record_input(name, *, uri=None, version=None):
 
 def prepare_write(context, path):
     manifest, generation = context.current()
-    if manifest.pending_operation:
+    if manifest.pending_operation or manifest.pending_step.delivery_operation:
         raise ExecutionConflict("A workspace operation is pending", phase="write")
     others = [o.path for name, step in manifest.steps.items() if name != context.step for o in step.outputs]
     validate_file_set([*others, path])
@@ -108,8 +108,19 @@ def cleanup_previous_outputs(context):
     previous = manifest.steps.get(context.step)
     if previous is None or not previous.outputs:
         return
+    from .lineage import drain
+    from .manifest import ReferenceIntent, SnapshotInput
+    active = [step for step in manifest.steps.values() if step.status == "succeeded"]
     invalidate_downstream(manifest, context.step)
+    for step in active:
+        if step.status == "stale":
+            for edge in step.inputs:
+                if isinstance(edge, SnapshotInput):
+                    manifest.execution.reference_cleanup.append(ReferenceIntent(
+                        version=edge.version, asset_id=edge.asset_id, holder="running/" + step.producer_step_revision))
     context.ownership._write(manifest, generation, "step-cleanup")
+    if manifest.execution.reference_cleanup:
+        drain(context.ownership)
     prefix = workspace_prefix(manifest.pipeline_version)
     for output in previous.outputs:
         _delete(context.ownership.bucket, f"{prefix}/{output.path}", output.generation)
@@ -130,16 +141,22 @@ def commit_step(context):
         verify_object(bucket, key, output)
         if getattr(bucket, "managed", False):
             bucket._verify_file(key, output)
+    from .manifest import SnapshotInput
+    from .lineage import protect, validate_edge
     for source in pending.inputs:
+        if isinstance(source, SnapshotInput):
+            validate_edge(bucket, source)
         if isinstance(source, ManagedInput):
             producer = valid_step(manifest, source.step_name, context.ownership.bucket, workspace_prefix(manifest.pipeline_version))
             output = next((o for o in producer.outputs if o.path == source.artifact), None)
             if (producer.producer_run_id, producer.producer_step_revision) != (source.run_id, source.step_revision) or output is None or output.generation != source.observed_object.generation:
                 raise InvalidArtifact("Input changed before step commit", phase="commit")
     previous = manifest.steps.get(context.step)
-    if not pending.outputs and (pending.inputs or (previous and previous.outputs)):
+    if not pending.outputs and (context.step == manifest.execution.training_step or (previous and previous.outputs)):
         raise InvalidArtifact("An artifact step cannot commit zero outputs", phase="commit")
     invalidate_downstream(manifest, context.step)
+    if pending.outputs:
+        pending.production_revision = uuid4().hex
     # Persist invalidity and verified versions before deleting historical files.
     context.ownership._write(manifest, generation, "commit-preparing")
     if previous:
@@ -152,13 +169,17 @@ def commit_step(context):
             raise OperationIncomplete("Unfinished writes prevent commit", phase="commit")
         if current.pending_step.outputs:
             current.steps[context.step] = StepRecord(status="succeeded", producer_run_id=context.run_id,
-                producer_step_revision=uuid4().hex, completed_at=datetime.now(timezone.utc),
+                producer_step_revision=current.pending_step.production_revision, completed_at=datetime.now(timezone.utc),
                 inputs=current.pending_step.inputs, outputs=current.pending_step.outputs)
+            protect(bucket, [current.steps[context.step]])
     return context.commit(update)
 
 
 def fail_step(context):
     current, generation = context.current()
+    if current.pending_operation and current.pending_operation.kind == "register":
+        current.execution.terminal_status = "failed"
+        return context.ownership._write(current, generation, "operation-failed")
     reconcile_writes(context.ownership.bucket, current)
     context.ownership._write(current, generation, "cleanup-preparing")
 

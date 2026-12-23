@@ -96,6 +96,8 @@ class Registration:
     def load(self, snapshot, index=None):
         _, value = self.read(index)
         if not value:
+            if snapshot.metadata_required:
+                raise SnapshotConflict("Required registration metadata missing")
             return {}
         if value["identity"] is None:
             raise OperationIncomplete("Registration metadata pending")

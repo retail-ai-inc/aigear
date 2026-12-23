@@ -20,7 +20,11 @@ def valid_step(manifest, step_name, bucket, prefix, visiting=None):
                 raise InvalidArtifact("Artifact object is missing", phase="validate", cause=exc) from exc
             if (meta.generation, meta.size, meta.crc32c) != (output.generation, output.size, output.crc32c):
                 raise InvalidArtifact("Artifact content/version changed", phase="validate")
+        from .lineage import validate_edge
+        from .manifest import SnapshotInput
         for source in step.inputs:
+            if isinstance(source, SnapshotInput):
+                validate_edge(bucket, source)
             if not isinstance(source, ManagedInput):
                 continue
             producer = valid_step(manifest, source.step_name, bucket, prefix, visiting)
@@ -41,7 +45,12 @@ def invalidate_downstream(manifest, step_name):
     affected = {step_name}
     while True:
         downstream = {name for name, step in manifest.steps.items()
-                      if any(isinstance(source, ManagedInput) and source.step_name in affected for source in step.inputs)}
+                      if any(isinstance(source, ManagedInput) and source.step_name in affected
+                             and source.step_name in manifest.steps
+                             and (source.run_id, source.step_revision) == (
+                                 manifest.steps[source.step_name].producer_run_id,
+                                 manifest.steps[source.step_name].producer_step_revision)
+                             for source in step.inputs)}
         if downstream <= affected:
             break
         affected.update(downstream)
