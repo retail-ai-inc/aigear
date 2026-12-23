@@ -1,6 +1,5 @@
 """Bucket-scoped, version-fenced delivery with a durable journal per operation."""
 
-from contextlib import contextmanager
 from datetime import datetime, timezone
 import json
 from hashlib import sha256
@@ -25,7 +24,7 @@ from .asset_operations import verify_object
 from .manifest import Contract, ReleaseManifest, Identifier, Generation
 from .release import ReleaseManager, _read, _validate
 from .release_plan import Candidate, Delivered, Delivery, DeliveryInfo, Origin, ReleasePlan
-from .release_sources import Sources, check_source, local, overlap
+from .release_sources import Sources, overlap
 
 ROOT = "_aigear/releases"
 INDEX = ROOT + "/targets.json"
@@ -41,33 +40,10 @@ def metadata(bucket, key):
 def candidates(group):
     if not group:
         return []
-    if isinstance(group, Delivery):
-        return [Candidate(path=f.path, size=f.size, crc32c=f.crc32c, source=f.source) for f in group.files]
-    return [
-        Candidate(
-            path=f.path,
-            size=f.size,
-            crc32c=f.crc32c,
-            source=Origin(
-                kind="legacy",
-                key=f.source_object.key,
-                generation=f.source_object.generation,
-                producer=f.model_dump_json(),
-            ),
-        )
-        for f in group.files
-    ]
+    return [Candidate(path=f.path, size=f.size, crc32c=f.crc32c, source=f.source) for f in group.files]
 
 
 def equivalent(a, b):
-    # Acquiring/releasing a workspace read token advances the control object
-    # generation without changing a producer revision or member generation.
-    if a.source.kind == "workspace":
-        a = a.model_copy(
-            update={
-                "source": a.source.model_copy(update={"manifest_generation": b.source.manifest_generation})
-            }
-        )
     return a == b
 
 
@@ -75,6 +51,8 @@ class Journal(Contract):
     schema_version: Literal[2] = 2
     operation_id: Identifier
     owner: Identifier | None
+    attempt: Identifier | None = None
+    linked: bool = True
     plan: ReleasePlan
     current: Delivery | ReleaseManifest | None
     backup: Delivery | ReleaseManifest | None
@@ -181,6 +159,8 @@ class Publisher(ReleaseManager):
         return cm, current, bm, backup, tuple(sorted(missing))
 
     def plan(self, kind, source, snapshot_id, primary, extras):
+        if kind not in ("snapshot", "rollback") or source is not None:
+            raise InvalidArtifact("Only registered snapshots may be published")
         self.registry()
         cm, self.current, bm, self.backup, missing = self.groups(kind == "rollback")
         policy = json.dumps([2, kind, primary, extras], separators=(",", ":"))
@@ -189,8 +169,6 @@ class Publisher(ReleaseManager):
                 raise BackupUnavailable("No backup")
             files = candidates(self.backup)
             policy = getattr(self.backup, "policy", "legacy")
-        elif source is not None:
-            files = list(self.sources.external(source))
         else:
             files = list(self.sources.managed(snapshot_id, primary, extras))
         if not files:
@@ -201,7 +179,9 @@ class Publisher(ReleaseManager):
         new = {f.path: f for f in files}
         same = {k for k in new.keys() & previous.keys() if equivalent(new[k], previous[k])} - set(missing)
         total = sum(f.size for f in files)
+        root = getattr(self.backup if kind == "rollback" else self.sources, "root", None)
         unchanged = (
+            getattr(self.current, "root", None) == root and
             isinstance(self.current, Delivery)
             and self.current.policy == policy
             and len(same) == len(new) == len(previous)
@@ -213,6 +193,7 @@ class Publisher(ReleaseManager):
             elif self.current:
                 backup_action = "replace" if self.backup else "create"
         plan = ReleasePlan(
+            root=root,
             pipeline_version=self.assets.pipeline_version,
             target=self.prefix,
             source_type=kind,
@@ -243,12 +224,15 @@ class Publisher(ReleaseManager):
             return p
         if (
             isinstance(self.current, Delivery)
+            and self.current.root == p.root
             and self.current.policy == p.policy
             and not (p.added or p.changed or p.removed)
         ):
             return self.info(self.current, bool(self.backup), "unchanged")
         op = uuid4().hex
+        context = active_context(required=False)
         self.record = Journal(
+            attempt=context.attempt if context else None, linked=context is None,
             operation_id=op, owner=uuid4().hex, plan=p, current=self.current, backup=self.backup
         )
         self.generation = "0"
@@ -260,6 +244,14 @@ class Publisher(ReleaseManager):
             content_type="application/json",
         ).generation
         self.save()
+        if context and p.root:
+            manifest, generation = context.current()
+            if manifest.pending_step.delivery_operation:
+                raise SnapshotConflict("Delivery already linked")
+            manifest.pending_step.delivery_operation = op
+            context.ownership._write(manifest, generation, "delivery-link")
+            self.record.linked = True
+            self.save()
         return self.execute()
 
     def preflight_size(self, plan):
@@ -271,6 +263,7 @@ class Publisher(ReleaseManager):
 
         def estimate(files, policy):
             return Delivery(
+                root=plan.root,
                 pipeline_version=plan.pipeline_version,
                 operation_id="f" * 32,
                 policy=policy,
@@ -289,33 +282,6 @@ class Publisher(ReleaseManager):
         )
         if len(result.model_dump_json().encode()) + 512 > storage.MANIFEST_LIMIT:
             raise ReleaseSizeError("Completion record exceeds storage limit", phase="preflight")
-
-    @contextmanager
-    def protected(self):
-        r = self.record
-        p = r.plan
-        if r.phase != "preparing" or p.source_type != "workspace" or active_context(required=False):
-            yield
-            return
-        ownership = self.assets._ownership()
-        m, generation = ownership.read()
-        if r.operation_id not in m.reader_tokens:
-            self._idle(m)
-            if m.pending_operation or m.pending_step:
-                raise SnapshotConflict("Workspace changed before reservation")
-            if generation != p.files[0].source.manifest_generation:
-                if not getattr(self, "retrying", False):
-                    raise SnapshotConflict("Stale workspace generation")
-                _, _, primary, extras = json.loads(p.policy)
-                now = sorted(self.sources.managed(None, primary, extras), key=lambda f: f.path)
-                if len(now) != len(p.files) or not all(equivalent(a, b) for a, b in zip(now, p.files)):
-                    raise SnapshotConflict("Workspace changed before retry")
-            m.reader_tokens.append(r.operation_id)
-            ownership._write(m, generation, "delivery-read")
-        try:
-            yield
-        finally:
-            ownership._update_reader(r.operation_id, acquire=False)
 
     def info(self, group, backup, status="completed"):
         uri = f"gs://{self.bucket.bucket_name}/"
@@ -376,10 +342,12 @@ class Publisher(ReleaseManager):
                 raise IntegrityError("Invalid or duplicate delivery receipt")
             r.progress[key] = generation
 
-    def operation(self, op, *, resume=False, source=None, confirm_stopped=None):
+    def operation(self, op, *, resume=False, confirm_stopped=None, selection=None):
         key = ROOT + "/" + identifier(op) + "/operation.json"
         self.generation = self.bucket.get_metadata(key).generation
         state = self.bucket.read_json(key, generation=self.generation)
+        if state.get("schema_version") != 3:
+            raise IntegrityError("Unsupported delivery journal")
         if state.get("schema_version") == 3:
             self.plan_generation = state.pop("plan_generation", None)
             if not isinstance(self.plan_generation, str) or not self.plan_generation.strip():
@@ -419,8 +387,19 @@ class Publisher(ReleaseManager):
                     and r.phase in ("publishing", "cleaning", "completed")
                 ),
             )
-        if source is not None and r.phase != "preparing":
-            raise SnapshotConflict("Source already frozen")
+        if selection is not None:
+            target, root_id, extras, expected = selection
+            if (p.target != target or p.source_type != "snapshot"
+                    or (root_id is not None and root_id != p.root.asset_id)
+                    or json.loads(p.policy)[3] != extras or (expected is not None and expected != p.plan_id)):
+                raise SnapshotConflict("Attempt already linked to another delivery")
+        if not r.linked:
+            workspace, _ = self.assets._ownership().read()
+            pending = workspace.pending_step
+            if not ((pending and pending.delivery_operation == op and pending.step_attempt_token == r.attempt)
+                    or (workspace.execution and op in workspace.execution.delivery_operations.values())):
+                raise ExecutionConflict("Unlinked delivery plan")
+            r.linked = True
         if r.phase == "completed":
             return self.info(r.result, bool(p.backup_generation or p.current_generation))
         if r.phase == "aborted":
@@ -429,13 +408,6 @@ class Publisher(ReleaseManager):
             raise ExecutionConflict("Executor stop proof required")
         if getattr(self, "plan_generation", None):
             self.load_progress()
-        if source is not None:
-            if (
-                r.phase != "preparing"
-                or check_source(source) != p.source_type
-                or tuple(sorted(self.sources.external(source), key=lambda f: f.path)) != p.files
-            ):
-                raise SnapshotConflict("Source differs from frozen plan")
         r.failure = None
         self.retrying = True
         r.owner = uuid4().hex
@@ -455,24 +427,14 @@ class Publisher(ReleaseManager):
                 if_generation_match=old,
                 metadata={
                     "aigear_operation": r.operation_id,
-                    "aigear_source_generation": generation or f.source.sha256,
+                    "aigear_source_generation": generation,
                 },
             )
-            if source is None:
-                path = self.sources.local_paths.get(f.path)
-                if not path or local(path, f.source.key, f.path) != f:
-                    raise SnapshotConflict("Local source changed or absent")
-                meta = self.bucket.upload(path, key, **opts)
-                if local(path, f.source.key, f.path) != f:
-                    raise SnapshotConflict("Local source changed")
-            else:
-                meta = source.copy_blob(
-                    src, key, destination_bucket=self.bucket, source_generation=generation, **opts
-                )
+            meta = source.copy_blob(src, key, destination_bucket=self.bucket, source_generation=generation, **opts)
         if (meta.size, meta.crc32c, meta.metadata.get("aigear_source_generation")) != (
             f.size,
             f.crc32c,
-            generation or f.source.sha256,
+            generation,
         ):
             raise IntegrityError("Copy checksum or source differs")
         if key not in r.progress:
@@ -497,8 +459,6 @@ class Publisher(ReleaseManager):
             s = f.source
             if p.source_type == "rollback":
                 self.transfer(key, f, "0", self.bucket, self.backup_prefix + "/" + f.path, versions[f.path])
-            elif s.kind == "local":
-                self.transfer(key, f, "0")
             else:
                 self.transfer(key, f, "0", self.sources.client(s.bucket), s.key, s.generation)
         self.verify_stage()
@@ -507,7 +467,7 @@ class Publisher(ReleaseManager):
             if (
                 tuple(
                     sorted(
-                        self.sources.managed(p.files[0].source.snapshot_id, primary, extras),
+                        self.sources.managed(p.root.asset_id, primary, extras),
                         key=lambda f: f.path,
                     )
                 )
@@ -538,10 +498,14 @@ class Publisher(ReleaseManager):
         if meta and meta.metadata.get("aigear_operation") == r.operation_id:
             payload = self.bucket.read_json(key, generation=meta.generation)
             if payload.get("committed") is True:
-                group = Delivery.model_validate(payload)
+                try:
+                    group = Delivery.model_validate(payload)
+                except ValueError as exc:
+                    raise SnapshotConflict("Invalid committed group", cause=exc) from exc
                 if (
                     group.operation_id != r.operation_id
                     or group.pipeline_version != p.pipeline_version
+                    or group.root != (r.current.root if backup else p.root)
                     or group.policy != policy
                     or candidates(group) != selection
                     or any(r.progress.get(prefix + "/" + f.path) != f.generation for f in group.files)
@@ -580,6 +544,7 @@ class Publisher(ReleaseManager):
             if metadata(self.bucket, name):
                 self.bucket.delete(name, if_generation_match=gen)
         group = Delivery(
+            root=getattr(r.current, "root", None) if backup else p.root,
             pipeline_version=p.pipeline_version,
             operation_id=r.operation_id,
             policy=policy,
@@ -649,12 +614,12 @@ class Publisher(ReleaseManager):
             backup,
         ) != (r.current, r.backup):
             raise SnapshotConflict("Target changed")
-        if p.source_type in ("workspace", "snapshot"):
+        if p.source_type == "snapshot":
             _, _, primary, extras = json.loads(p.policy)
-            snapshot = p.files[0].source.snapshot_id
+            snapshot = p.root.asset_id if p.root else None
             if (
                 tuple(sorted(self.sources.managed(snapshot, primary, extras), key=lambda f: f.path))
-                != p.files
+                != p.files or self.sources.root != p.root
             ):
                 raise SnapshotConflict("Producer changed")
         self.stage()
@@ -663,16 +628,16 @@ class Publisher(ReleaseManager):
         r = self.record
         p = r.plan
         reserved = False
-        was_staged = r.phase == "staged"
+
         try:
-            with self.protected():
-                self.registry(r.operation_id)
-                reserved = True
-                if r.phase == "preparing":
-                    self.prepare()
+            if p.root:
+                from .lineage import reference
+                reference(self.assets._bucket, p.root.version, p.root.asset_id, add="delivery/" + r.operation_id)
+            self.registry(r.operation_id)
+            reserved = True
+            if r.phase == "preparing":
+                self.prepare()
             if r.phase == "staged":
-                if was_staged and p.source_type == "workspace":
-                    self.assets._ownership()._update_reader(r.operation_id, acquire=False)
                 self.save("backup" if r.current and p.source_type != "rollback" else "publishing")
             if r.phase == "backup":
                 self.verify_stage()
@@ -683,6 +648,17 @@ class Publisher(ReleaseManager):
                 self.verify_backup()
                 r.result = self.install()
                 self.save("cleaning")
+            if p.root:
+                from .lineage import reference
+                token = f"release/{self.bucket.bucket_name}/{p.target}"
+                backup = r.current if r.current and p.source_type != "rollback" else r.backup
+                for label, new, old in [(token, r.result, r.current), ("backup/" + token, backup, r.backup)]:
+                    if getattr(new, "root", None):
+                        reference(self.assets._bucket, new.root.version, new.root.asset_id, add=label)
+                for label, new, old in [(token, r.result, r.current), ("backup/" + token, backup, r.backup)]:
+                    if getattr(old, "root", None) and old.root != getattr(new, "root", None):
+                        reference(self.assets._bucket, old.root.version, old.root.asset_id, remove=label)
+                reference(self.assets._bucket, p.root.version, p.root.asset_id, remove="delivery/" + r.operation_id)
             self.cleanup()
             self.registry(r.operation_id, finish=True)
             r.owner = None
@@ -710,6 +686,8 @@ class Publisher(ReleaseManager):
                 if reserved:
                     self.registry(r.operation_id, finish=True, aborted=True)
                 self.save("aborted")
+                if p.root:
+                    reference(self.assets._bucket, p.root.version, p.root.asset_id, remove="delivery/" + r.operation_id)
                 raise
             self.save()
             raise OperationIncomplete(

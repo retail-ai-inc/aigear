@@ -2,7 +2,6 @@
 
 from hashlib import sha256
 import json
-import re
 from typing import Literal
 from pydantic import ConfigDict, model_validator, field_validator
 from .manifest import (
@@ -21,17 +20,15 @@ from .asset_paths import validate_file_set, category_segment, artifact_path
 
 
 def policy_version(value):
-    if value == "legacy":
-        return value
     version, kind, primary, extras = json.loads(value)
     if (
         type(version) != int
         or version != 2
-        or kind not in ("workspace", "snapshot", "local", "mapping", "gcs")
+        or kind != "snapshot"
     ):
         raise ValueError("Unsupported release policy")
     category_segment(primary)
-    if not isinstance(extras, list) or any(artifact_path(item) != item for item in extras):
+    if not isinstance(extras, list) or any(artifact_path(item["path"] if isinstance(item, dict) else item) != (item["path"] if isinstance(item, dict) else item) for item in extras):
         raise ValueError("Invalid policy extras")
     return value
 
@@ -47,32 +44,22 @@ class Frozen(Contract):
 
 
 class Origin(Frozen):
-    kind: Literal["workspace", "snapshot", "local", "gcs", "legacy"]
+    version: Identifier
+    kind: Literal["snapshot"]
     key: ObjectKey
-    bucket: Text | None = None
-    generation: Generation | None = None
-    sha256: Text | None = None
-    snapshot_id: Identifier | None = None
-    manifest_generation: Generation | None = None
-    producer: Text | None = None
+    bucket: Text
+    generation: Generation
+    snapshot_id: Identifier
+    manifest_generation: Generation
+    producer: Text
 
     @model_validator(mode="after")
     def check(self):
-        if self.kind == "local":
-            if not re.fullmatch("[0-9a-f]{64}", self.sha256 or "") or self.bucket or self.generation:
-                raise ValueError("Invalid local identity")
-        elif not self.generation or (self.kind != "legacy" and not self.bucket):
-            raise ValueError("Missing fixed object")
-        if self.kind in ("workspace", "snapshot", "legacy"):
-            if not self.producer:
-                raise ValueError("Missing producer")
-            f = ReleaseFile.model_validate_json(self.producer)
-            if (f.source_object.key, f.source_object.generation) != (self.key, self.generation):
-                raise ValueError("Inconsistent producer")
-        elif self.producer or self.snapshot_id or self.manifest_generation:
-            raise ValueError("Unexpected managed identity")
-        if self.kind == "snapshot" and not (self.snapshot_id and self.manifest_generation):
-            raise ValueError("Missing snapshot identity")
+        f = ReleaseFile.model_validate_json(self.producer)
+        if (f.source_object.key, f.source_object.generation) != (self.key, self.generation):
+            raise ValueError("Inconsistent producer")
+        if not self.key.startswith(f"assets/{self.version}/{self.snapshot_id}_"):
+            raise ValueError("Invalid snapshot location")
         return self
 
 
@@ -123,7 +110,14 @@ class Delivered(Candidate):
         return self.producer.inputs if self.producer else []
 
 
+class Root(Frozen):
+    version: Identifier
+    asset_id: Identifier
+    generation: Generation
+
+
 class Delivery(Frozen):
+    root: Root | None = None
     schema_version: Literal[2] = 2
     manifest_type: Literal["release"] = "release"
     pipeline_version: Identifier
@@ -144,8 +138,8 @@ class Delivery(Frozen):
 
     @model_validator(mode="after")
     def complete(self):
-        if not self.files:
-            raise ValueError("Empty release")
+        if not self.files or not self.root or self.root.version != self.pipeline_version:
+            raise ValueError("Empty release or invalid root")
         kind = "legacy" if self.policy == "legacy" else json.loads(self.policy)[1]
         allowed = {"local", "gcs"} if kind == "mapping" else {kind}
         if any(f.source.kind not in allowed for f in self.files):
@@ -155,10 +149,11 @@ class Delivery(Frozen):
 
 
 class ReleasePlan(Frozen):
+    root: Root | None = None
     pipeline_version: Identifier
     target: ReleasePath
     release_uri: Text | None = None
-    source_type: Literal["local", "gcs", "mapping", "workspace", "snapshot", "rollback"]
+    source_type: Literal["snapshot", "rollback"]
     policy: Text = "v2"
     plan_id: Text | None = None
     current_generation: Generation | None = None
@@ -180,6 +175,8 @@ class ReleasePlan(Frozen):
     @model_validator(mode="after")
     def check(self):
         if self.status != "skipped":
+            if not self.root or self.root.version != self.pipeline_version:
+                raise ValueError("Invalid release root")
             policy_version(self.policy)
             if not self.files:
                 raise ValueError("Empty delivery")

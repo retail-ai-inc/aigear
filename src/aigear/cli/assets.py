@@ -4,7 +4,6 @@ import argparse
 from contextlib import redirect_stdout
 from dataclasses import asdict
 import json
-from pathlib import Path
 import sys
 from aigear import AssetManager
 from aigear.common.schema.bucket_schema import (
@@ -23,7 +22,7 @@ from aigear.management.asset_errors import (
     ReleaseSizeError,
     SnapshotConflict,
 )
-from aigear.management.release_sources import parse
+
 
 
 def diagnostic(exc, code):
@@ -48,7 +47,7 @@ def diagnostic(exc, code):
         if isinstance(cause, kind):
             return name, message
     return {
-        2: ("INVALID_ARGUMENT", "Check command arguments and the source map."),
+        2: ("INVALID_ARGUMENT", "Check command arguments."),
         3: ("VALIDATION_FAILED", "Review the selection and target."),
         4: ("STORAGE_ERROR", "Check configuration and storage availability."),
         5: ("OPERATION_PENDING", "Inspect operation status before resuming."),
@@ -72,24 +71,6 @@ class SafeParser(argparse.ArgumentParser):
         super().error(message)
 
 
-def unique(items):
-    if len(dict(items)) != len(items):
-        raise ValueError("Duplicate key")
-    return dict(items)
-
-
-def mapping(path):
-    data = json.loads(path.read_text(encoding="utf-8"), object_pairs_hook=unique)
-    if not isinstance(data, dict) or not data:
-        raise ValueError("Expected mapping")
-    result = {}
-    for k, v in data.items():
-        if not isinstance(v, str) or v.endswith("/"):
-            raise ValueError("Expected single files")
-        result[k] = v if parse(v)[0] else path.parent / v
-    return result
-
-
 def dispatch(args):
     with AssetManager.from_config(args.version) as assets:
         if args.command == "status":
@@ -98,24 +79,14 @@ def dispatch(args):
             return assets.rollback_release(
                 path=args.path, dry_run=args.dry_run, expected_plan_id=args.expected_plan_id
             )
-        source = args.source
-        if args.source_map is not None:
-            if not args.source_map.strip():
-                raise ValueError("Empty map path")
-            if args.command == "publish" and (args.primary_type is not None or args.extra_file is not None):
-                raise ValueError("Invalid combination")
-            if assets.bucket_on:
-                source = mapping(Path(args.source_map))
-            elif args.command == "publish" and args.dry_run:
-                return assets._deliver(args.path, "mapping", None, None, None, [], True, None)
+        if args.command == "purge-trash":
+            return assets.purge_trash(older_than_days=args.older_than_days, dry_run=not args.execute)
         if args.command == "resume":
-            return assets.resume_release(args.operation_id, source=source)
-        return assets.publish_to_release_bucket(
+            return assets.resume_release(args.operation_id)
+        return assets.register_to_release_gcs(
             path=args.path,
-            source=source,
-            snapshot_id=args.snapshot_id,
+            asset_id=args.asset_id,
             extra_files=args.extra_file,
-            primary_type=args.primary_type,
             dry_run=args.dry_run,
             expected_plan_id=args.expected_plan_id,
         )
@@ -125,25 +96,23 @@ def main(argv=None):
     parser = SafeParser(prog="aigear-assets", allow_abbrev=False)
     parser.arguments = sys.argv[1:] if argv is None else argv
     commands = parser.add_subparsers(dest="command", required=True)
-    for name in ("publish", "rollback", "status", "resume"):
+    for name in ("register-to-release-gcs", "rollback", "status", "resume", "purge-trash"):
         sub = commands.add_parser(name, allow_abbrev=False)
         sub.arguments = parser.arguments
         sub.add_argument("--version", required=True)
         sub.add_argument("--json", action="store_true")
-        if name in ("publish", "rollback"):
+        if name in ("register-to-release-gcs", "rollback"):
             sub.add_argument("--path")
             sub.add_argument("--dry-run", action="store_true")
             sub.add_argument("--expected-plan-id")
+        elif name == "purge-trash":
+            sub.add_argument("--older-than-days", type=int, required=True)
+            sub.add_argument("--execute", action="store_true")
         else:
             sub.add_argument("--operation-id", required=True)
-        if name in ("publish", "resume"):
-            select = sub.add_mutually_exclusive_group()
-            select.add_argument("--source")
-            select.add_argument("--source-map")
-            if name == "publish":
-                select.add_argument("--snapshot-id")
-                sub.add_argument("--primary-type")
-                sub.add_argument("--extra-file", action="append")
+        if name == "register-to-release-gcs":
+            sub.add_argument("--asset-id")
+            sub.add_argument("--extra-file", action="append")
     args = parser.parse_args(argv)
     code = 0
     try:
