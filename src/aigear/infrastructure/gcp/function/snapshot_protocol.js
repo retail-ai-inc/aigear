@@ -113,12 +113,33 @@ async function abortRegistration(store, operation) {
   await clear(store, operation);
 }
 
+async function finishRegistration(store, operation) {
+  const run = operation.source.manifest.execution.run_id;
+  const key = `runtime/references/${store.version}/${run}.json`;
+  try {
+    await writeAt(store, key, {status: "assets", holders: []}, "0");
+  } catch (error) {
+    if ((error.response?.status ?? error.code) !== 412) throw error;
+    const { value } = await readAt(store, key);
+    if (value.status !== "assets" || !Array.isArray(value.holders)) throw new ExecutionConflict("Reference conflict");
+  }
+  await clear(store, operation);
+}
+
 export async function completeRegistration(store, operation) {
   const source = operation.source.manifest;
   const execution = source.execution;
-  if (execution?.status !== 'succeeded' || source.last_run_id !== execution.run_id || source.pending_step
-      || !execution.expected_steps?.length
-      || !execution.expected_steps.every(step => execution.committed_steps.includes(step))) {
+  if (operation.registration_data || Object.values(source.steps).some(step =>
+      step.inputs.some(input => input.kind === "snapshot"))) {
+    throw new OperationIncomplete("Resume metadata and reference protection with Python: " + operation.operation_id);
+  }
+  const steps = source.runtime?.requested_steps ?? execution?.requested_steps ?? [];
+  const boundary = steps.indexOf(execution?.training_step);
+  if (!execution || source.last_run_id !== execution.run_id || source.pending_step?.writes_started
+      || boundary < 0 || !execution.output_steps?.includes(execution.training_step)
+      || !steps.slice(0, boundary + 1).every((step, index) => execution.committed_steps[index] === step
+          && (!execution.output_steps.includes(step) || (source.steps[step]?.producer_run_id === execution.run_id
+             && source.steps[step]?.outputs?.length)))) {
     await abortRegistration(store, operation);
     throw new ExecutionConflict('Fixed registration source is not a complete successful run');
   }
@@ -152,7 +173,7 @@ async function continueRegistration(store, operation) {
       throw new ExecutionConflict('Committed registration differs from fixed source');
     }
     await validateMembers(store, target, prefix);
-    await clear(store, operation);
+    await finishRegistration(store, operation);
     return;
   }
   if (!target?.pending_operation) {
@@ -212,11 +233,11 @@ async function continueRegistration(store, operation) {
   }
   await validateMembers(store, source, sourcePrefix, true);
   target.steps = steps; target.included_steps = Object.keys(steps);
-  target.pending_operation = null; target.committed = true; target.sealed = true;
+  target.pending_operation = null; target.committed = true; target.sealed = true; target.sealed_at = new Date().toISOString();
   target.revision += 1; target.updated_at = new Date().toISOString();
   await validateMembers(store, target, prefix);
   await writeAt(store, key, target, generation);
-  await clear(store, operation);
+  await finishRegistration(store, operation);
 }
 
 export async function sealSnapshots(store, manifest) {

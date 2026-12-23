@@ -128,6 +128,7 @@ export class GCSManifestStore {
     const record = { run_id: e.run_id, status: e.status, started_at: e.run_started_at,
       scope: plan.scope, requested_steps: plan.requested_steps, committed_steps: e.committed_steps,
       current_step: e.current_step, attempt_no: plan.attempt_no };
+    if (Object.keys(e.delivery_operations || {}).length) record.delivery_operations = e.delivery_operations;
     const stored = await this.createRecord(`runtime/${this.version}/runs/${safeId(e.run_id)}/summary.json`, record);
     if (Object.keys(record).some(key => JSON.stringify(record[key]) !== JSON.stringify(stored[key]))) {
       throw new ExecutionConflict('Conflicting run summary');
@@ -159,6 +160,10 @@ export async function reconcileStoppedStep(store, identity, confirmStopped) {
   const e = owned(manifest, identity);
   const pending = manifest.pending_step;
   if (!pending) return;
+  if (manifest.pending_operation || pending.delivery_operation || pending.reference_intents?.length) {
+    throw new OperationIncomplete("Python recovery required for " + e.run_id + "/" +
+      (manifest.pending_operation?.operation_id ?? pending.delivery_operation ?? pending.step_attempt_token));
+  }
   if (pending.run_id !== e.run_id || pending.step_name !== e.current_step
       || pending.step_attempt_token !== e.step_attempt_token) throw new ExecutionConflict('Pending attempt changed');
   const objects = store.storage.objects;
@@ -242,6 +247,9 @@ export class CloudRunProtocol {
       e = manifest.execution = { run_id: task.run_id, run_started_at: started.toISOString(),
         owner_token: crypto.randomUUID(), status: 'waiting', current_step: null,
         step_attempt_token: null, committed_steps: [], worker_token: null, terminal_status: null };
+      e.training_step = task.training_step ?? 'training';
+      e.output_steps = [];
+      if (!manifest.runtime) e.requested_steps = task.requested_steps ?? null;
       if (manifest.runtime) e.expected_steps = task.expected_steps || [];
     } else {
       if (e.run_id !== task.run_id || new Date(e.run_started_at).getTime() !== started.getTime()) {
@@ -266,6 +274,9 @@ export class CloudRunProtocol {
       if (e.current_step === task.step_name) return identityOf(task, e);
     }
     if (manifest.pending_operation || manifest.pending_step) throw new ExecutionConflict('Workspace has pending work');
+    if (e.requested_steps && e.requested_steps[e.committed_steps.length] !== task.step_name) {
+      throw new ExecutionConflict("Unexpected successor");
+    }
     e.previous_step_name = previous?.step_name ?? null;
     e.previous_step_attempt_token = previous?.step_attempt_token ?? null;
     e.current_step = task.step_name;
@@ -303,6 +314,9 @@ export class CloudRunProtocol {
     if (e.terminal_status && e.terminal_status !== outcome) throw new ExecutionConflict('Terminal outcome changed');
     if (succeeded && (!e.committed_steps.includes(identity.step_name) || manifest.pending_step)) {
       throw new ExecutionConflict('Success requires committed step');
+    }
+    if (manifest.pending_step && manifest.pending_operation) {
+      throw new OperationIncomplete('Reconcile operation before step cleanup: ' + manifest.pending_operation.operation_id);
     }
     if (manifest.pending_step) {
       // PR-05 must reconcile outputs after confirming the container has stopped.

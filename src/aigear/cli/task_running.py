@@ -32,7 +32,7 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
                     module_path = pipeline_config[name]["pipeline_step"]
                     LoadModule(module_path).load_module()(pipeline_version=pipeline_version)
 
-                run_local_pipeline(pipeline_version, aigear_config, expected_steps, execute)
+                run_local_pipeline(pipeline_version, aigear_config, expected_steps, execute, training_step=pipeline_config.get("runtime", {}).get("training_step", "training"))
                 return True
             except Exception as exc:
                 logger.error(f"Error while executing pipeline {pipeline_version}: {exc}")
@@ -50,7 +50,7 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
             if ctx:
                 step_started_at = time.monotonic()
                 emit_lifecycle_log("pipeline_step_started", ctx)
-            with workflow_step(pipeline_version, step_name, aigear_config,
+            with workflow_step(pipeline_version, step_name, aigear_config, training_step=pipeline_config.get("runtime", {}).get("training_step", "training"),
                                expected_steps=expected_steps) as execute:
                 if execute:
                     function_module = LoadModule(module_path).load_module()
@@ -178,7 +178,7 @@ def runtime_command(args):
             if args.subcommand == "resume":
                 result = runtime.resume(args.run_id, fingerprint=fingerprint, execute=execute, plan_id=args.plan_id)
             else:
-                status = run_local_pipeline(args.version, runtime.config, requested, execute,
+                status = run_local_pipeline(args.version, runtime.config, requested, execute, training_step=config.get("runtime", {}).get("training_step", "training"),
                                             fingerprint=fingerprint, key=args.idempotency_key,
                                             replayable_steps=[step for step in requested
                                                               if config[step].get("runtime_replay") == "managed_pure"],

@@ -1004,6 +1004,11 @@ export async function processManagedMessage(payload, auth, { seal, reconcileFail
   const dispatch = { ...task };
   delete dispatch.idempotency_key;
   delete dispatch.runtime_plan;
+  delete dispatch.requested_steps;
+  const requested = tasks.map(item => item.step_name);
+  if (new Set(requested).size !== requested.length || requested.some(name => !name)
+      || tasks.some(item => item.training_step !== task.training_step)) throw new Error('Invalid managed queue');
+  if (!identity && !task.runtime_v2) dispatch.requested_steps = requested;
   if (task.runtime_v2) {
     dispatch.runtime_message = messages[0];
     dispatch.runtime_project = CONFIG.projectId;
@@ -1015,7 +1020,7 @@ export async function processManagedMessage(payload, auth, { seal, reconcileFail
       const fields = new Set(['disk_size_gb', 'docker_image', 'env', 'gke_cluster', 'gke_zone',
         'gpu', 'gpu_count', 'gpu_type', 'model_class_path', 'pipeline_version', 'project_name',
         'run_id', 'run_started_at_utc', 'spec', 'step_name', 'venv', 'vm_image', 'vm_name',
-        'train_bucket', 'runtime_v2', 'expected_steps', 'input_version']);
+        'train_bucket', 'runtime_v2', 'expected_steps', 'input_version', 'training_step']);
       const queue = tasks.map(item => Object.fromEntries(Object.entries(item).filter(([key]) => fields.has(key))));
       const pinned = queue.every(item => /@sha256:[0-9a-f]{64}$/.test(item.docker_image) && item.input_version);
       if (tasks.some(item => Object.keys(item).some(key => !fields.has(key) && key !== 'idempotency_key'))) {

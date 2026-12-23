@@ -358,6 +358,8 @@ def _build_messages(
         )
         message["train_bucket"] = aigear_config.gcp.bucket.train_bucket.bucket_name
         runtime = pipeline_config.get("runtime", {})
+        if "training_step" in runtime:
+            message["training_step"] = runtime["training_step"]
         if runtime.get("enabled"):
             message["runtime_v2"] = True
             if runtime.get("input_version"):

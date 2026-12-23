@@ -30,7 +30,7 @@ def seal_run(bucket, manifest):
 
 
 @contextmanager
-def workflow_step(pipeline_version, step_name, config, *, expected_steps=None):
+def workflow_step(pipeline_version, step_name, config, *, training_step="training", expected_steps=None):
     bucket = training_bucket(config, pipeline_version)
     ownership = RunOwnership(bucket, pipeline_version)
     cloud = bool(os.environ.get("AIGEAR_OWNER_TOKEN") or os.environ.get("AIGEAR_STEP_ATTEMPT_TOKEN"))
@@ -52,7 +52,7 @@ def workflow_step(pipeline_version, step_name, config, *, expected_steps=None):
                 yield False
                 return
         else:
-            execution = ownership.acquire(uuid4().hex, datetime.now(timezone.utc))
+            execution = ownership.acquire(uuid4().hex, datetime.now(timezone.utc), requested_steps=[step_name], training_step=training_step)
             execution = ownership.prepare_step(execution.run_id, execution.owner_token, step_name)
             run_id, owner, attempt = execution.run_id, execution.owner_token, execution.step_attempt_token
         success = False
@@ -82,7 +82,7 @@ def _execute_step(ownership, run_id, owner, step, attempt, expected_steps):
             raise
 
 
-def run_local_pipeline(pipeline_version, config, steps, execute, *, fingerprint=None, key=None,
+def run_local_pipeline(pipeline_version, config, steps, execute, *, training_step="training", fingerprint=None, key=None,
                        expected_steps=None, replayable_steps=()):
     """Run the configured steps under a single workspace owner."""
     from aigear.management.pipeline_runtime import acquire_local
@@ -90,8 +90,8 @@ def run_local_pipeline(pipeline_version, config, steps, execute, *, fingerprint=
     bucket = training_bucket(config, pipeline_version)
     try:
         ownership = RunOwnership(bucket, pipeline_version)
-        scope = "single" if expected_steps is not None else "full"
-        run = acquire_local(ownership, steps, expected_steps or steps, scope, fingerprint, key, replayable_steps)
+        scope = "single" if expected_steps is not None and len(steps) == 1 else "full"
+        run = acquire_local(ownership, steps, expected_steps or steps, scope, fingerprint, key, replayable_steps, training_step)
         if isinstance(run, str):
             return run
         execute_remaining(ownership, run, steps, execute)

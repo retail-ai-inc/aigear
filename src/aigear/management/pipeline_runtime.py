@@ -48,9 +48,10 @@ def summary(manifest):
     plan = manifest.runtime
     return dict(run_id=run.run_id, status=run.status, started_at=run.run_started_at.isoformat(),
                 scope=plan.scope if plan else "unknown",
-                requested_steps=plan.requested_steps if plan else None,
+                requested_steps=plan.requested_steps if plan else run.requested_steps,
                 committed_steps=run.committed_steps, current_step=run.current_step,
-                attempt_no=plan.attempt_no if plan else None)
+                attempt_no=plan.attempt_no if plan else None,
+                **({"delivery_operations": run.delivery_operations} if run.delivery_operations else {}))
 
 
 def read_summary(bucket, path):
@@ -60,7 +61,7 @@ def read_summary(bucket, path):
     return {field: record[field] for field in (
         "run_id", "status", "started_at", "scope", "requested_steps", "committed_steps",
         "current_step", "attempt_no"
-    )}
+    )} | ({"delivery_operations": record["delivery_operations"]} if record.get("delivery_operations") else {})
 
 
 def create_once(bucket, key, data):
@@ -102,13 +103,15 @@ def request_status(owner, run_id, plan):
         return None
 
 
-def acquire_local(owner, requested, expected, scope, fingerprint, key=None, replayable_steps=()):
+def acquire_local(owner, requested, expected, scope, fingerprint, key=None, replayable_steps=(), training_step="training"):
     run_id = uuid4().hex
     started = datetime.now(timezone.utc)
+    if len(requested) != len(set(requested)):
+        raise ValueError("Duplicate requested steps")
     if key is not None and (not key or not fingerprint):
         raise ValueError("Request key and immutable plan are required")
     if not fingerprint:
-        return owner.acquire(run_id, started, expected_steps=expected)
+        return owner.acquire(run_id, started, requested_steps=requested, training_step=training_step, expected_steps=expected)
     if not isinstance(owner.bucket, LocalGCSMock):
         raise OperationIncomplete("Local process evidence requires local storage", phase="plan")
     plan = RuntimePlan(scope=scope, requested_steps=requested, digest=fingerprint,
@@ -117,12 +120,14 @@ def acquire_local(owner, requested, expected, scope, fingerprint, key=None, repl
         plan.request_ref = digest(key)
         prefix = f"runtime/{owner.pipeline_version}"
         path = f"{prefix}/requests/{plan.request_ref}.json"
-        record = dict(run_id=run_id, started_at=started.isoformat(), digest=fingerprint)
+        record = dict(run_id=run_id, started_at=started.isoformat(), digest=fingerprint,
+                      training_step=training_step, requested_steps=list(requested))
         try:
             owner.bucket.write_json(path, record, if_generation_match="0")
         except PreconditionFailed:
             record = owner.bucket.read_json(path)
-            if record["digest"] != fingerprint:
+            if (record["digest"] != fingerprint or record.get("training_step", "training") != training_step
+                    or record.get("requested_steps", list(requested)) != list(requested)):
                 raise ExecutionConflict("Request key reused with different plan", phase="request")
             run_id = identifier(record["run_id"])
             started = datetime.fromisoformat(record["started_at"])
@@ -130,7 +135,7 @@ def acquire_local(owner, requested, expected, scope, fingerprint, key=None, repl
             if status:
                 return status
     try:
-        return owner.acquire(run_id, started, plan=plan, expected_steps=expected)
+        return owner.acquire(run_id, started, plan=plan, training_step=training_step, expected_steps=expected)
     except ExecutionConflict:
         if key:
             status = request_status(owner, run_id, plan)
@@ -169,7 +174,15 @@ def diagnose(manifest, generation, config=None):
     actions = []
     evidence = []
     phase = data["status"]
+    registration = (operation and operation.kind == "register" and pending and not pending.writes_started
+                    and run and manifest.runtime and operation.source.manifest.last_run_id == run.run_id)
     if operation:
+        data["pending_operation_id"] = operation.operation_id
+    if pending and pending.delivery_operation:
+        data["delivery_operation"] = pending.delivery_operation
+    if run and run.delivery_operations:
+        data["delivery_operations"] = run.delivery_operations
+    if operation and not registration:
         blockers.append(f"pending_{operation.kind}")
     if manifest.reader_tokens:
         blockers.append("active_readers")
@@ -206,7 +219,7 @@ def diagnose(manifest, generation, config=None):
             actions.append("recover")
             replay_safe = (isinstance(plan.executor, ProcessIdentity) and run.current_step in plan.replayable_steps
                            and run.current_step != "model_service")
-            if not run.terminal_status and (not pending or replay_safe) and run.committed_steps != plan.requested_steps:
+            if not registration and not (pending and pending.delivery_operation) and not run.terminal_status and (not pending or replay_safe) and run.committed_steps != plan.requested_steps:
                 if isinstance(plan.executor, ProcessIdentity) or (plan.queue and run.current_step in run.committed_steps):
                     actions.append("resume")
     version = manifest.pipeline_version
@@ -340,11 +353,13 @@ class PipelineRuntime:
                     if meta.generation != output.generation:
                         raise ExecutionConflict("Interrupted output changed", phase="recovery")
             if outcome == "succeeded" or action == "resume":
-                for step in run.committed_steps:
-                    if step in manifest.steps:
+                for step in run.output_steps:
+                    if step in run.committed_steps and step in manifest.steps:
                         record = valid_step(manifest, step, bucket, workspace_prefix(self.version))
                         if record.producer_run_id != run_id:
                             raise ExecutionConflict("Stale step", phase="recovery")
+                    else:
+                        raise ExecutionConflict("Missing production record", phase="recovery")
             pending = manifest.pending_step.model_dump(mode="json") if manifest.pending_step else None
             token = digest(["runtime-v2", self.config.gcp.bucket.train_bucket.bucket_name, self.version,
                             run_id, generation, action, plan.model_dump(mode="json"), run.step_attempt_token,
@@ -371,7 +386,14 @@ class PipelineRuntime:
             run.worker_token = None
             if action == "recover":
                 run.terminal_status = outcome
+            if manifest.pending_operation:
+                manifest.pending_operation.progress_revision += 1
             owner._write(manifest, generation, "recover-acquire")
+            if manifest.pending_operation:
+                from .assets import Assets
+                Assets._from_bucket(self.version, bucket)._resume_register(manifest.pending_operation)
+                manifest, generation = owner.read()
+                run = owner._owned(manifest, run_id, run.owner_token, run.current_step, run.step_attempt_token)
             audit = f"{self.prefix}/{run_id}/operations/{token}.json"
             create_once(bucket, audit, dict(action=action, evidence=data["evidence"], generation=generation,
                                             automatic=automatic, timestamp=now.isoformat(),
@@ -398,6 +420,12 @@ class PipelineRuntime:
         owner._write(manifest, generation, "recovery-cleanup")
         manifest, generation = owner.read()
         owner._owned(manifest, run.run_id, run.owner_token)
+        from .lineage import queue_cleanup, drain
+        from .manifest import SnapshotInput
+        if retry:
+            manifest.execution.retry_defaults = {edge.version: edge.asset_id for edge in manifest.pending_step.inputs
+                                                 if isinstance(edge, SnapshotInput) and edge.default_selection}
+        queue_cleanup(manifest, failed=True)
         cleanup_failed_step(owner.bucket, manifest)
         manifest.pending_step = None
         manifest.execution.status = "waiting"
@@ -405,3 +433,5 @@ class PipelineRuntime:
             manifest.execution.current_step = None
             manifest.execution.step_attempt_token = None
         owner._write(manifest, generation, "recovery-cleaned")
+        if manifest.execution.reference_cleanup:
+            drain(owner)
