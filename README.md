@@ -190,7 +190,7 @@ backups, historical `feature/` data and release compatibility.
 
 ### Publish a verified release
 
-Preview a sealed run with `aigear-assets publish --version v1 --snapshot-id RUN_ID --dry-run --json`.
+Preview a sealed run with `aigear-assets register-to-release-gcs --version v1 --asset-id RUN_ID --dry-run --json`.
 Review the source generations, removed files and backup impact before passing the
 same selection and `--expected-plan-id` to the publishing job. Local mode returns
 `skipped`. See the [release runbook](docs/asset-release-operations.md) for the

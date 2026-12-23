@@ -488,8 +488,8 @@ from aigear import AssetManager
 
 with AssetManager.from_config("logistic_regression") as assets:
     snapshot = assets.register(tags={"algorithm": "logistic_regression"})
-    selection = dict(snapshot_id=snapshot.run_id, extra_files=["feature/scaler_model.pkl"])
-    plan = assets.publish_to_release_bucket(**selection, dry_run=True)
+    selection = dict(asset_id=snapshot.asset_id, extra_files=["feature/scaler_model.pkl"])
+    plan = assets.register_to_release_gcs(**selection, dry_run=True)
     print(plan.model_dump_json(indent=2))
 ```
 

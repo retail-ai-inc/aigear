@@ -82,12 +82,11 @@ independently. The scoped API no longer exposes a public bucket client.
 | List | Committed backups | Snapshots, optionally trash |
 | Restore, retire, publish, rollback | skipped, local_mode | Version-fenced operations |
 
-Registration requires a successful complete run. No local backup is created
+Registration requires committed training and its requested prefix. No local backup is created
 automatically. Re-registering identical content reuses the backup. Keep
 checkpoint, metrics and report files outside training. The default release
 contains every valid training member, with explicit extras flattened by name.
-Only deploy when the result status is completed. The legacy publish and
-rollback methods delegate to publish_to_release_bucket and rollback_release.
+Only deploy when the result status is completed. Use register_to_release_gcs and rollback_release for sealed assets.
 Use `read_release_files` from `aigear.management.release` as a context manager
 for a verified group of local paths. Load the entire group before switching
 the serving reference. The legacy bytes reader remains available.
@@ -109,7 +108,7 @@ predictions before switching the training and service images together.
 | feature/scaler_model.pkl | features/scaler_model.pkl | scaler_model.pkl via extra_files |
 | training/logistic_regression.pkl | training/logistic_regression.pkl | logistic_regression.pkl |
 
-Use `assets.publish_to_release_bucket(extra_files=["features/scaler_model.pkl"])`.
+Use `assets.register_to_release_gcs(extra_files=["features/scaler_model.pkl"])`.
 For rollback use `assets.rollback_release()` or point the service to the previous
 validated deployment. Keep the upgraded readers for mixed-category manifests.
 
@@ -119,24 +118,9 @@ operation with its original parameters. Stop legacy writers on that target.
 The new publisher uses a bucket-wide prefix registry and an independent
 operation journal. See the [release runbook](asset-release-operations.md).
 
-## Optional offline import from 0.3.0
+## Isolate previous formats
 
-Stop readers and writers. Resolve old journals, reader tokens, failed runs
-and pending operations in 0.3.0 first. Preserve the original absolute mount
-because the old SQLite database identity depends on it. Back up the full volume
-and run the following from the project root with an unused destination version.
-
-```python
-from aigear.management.local_migration import migrate_local_assets
-
-count = migrate_local_assets("train-bucket", "v1")
-```
-
-The importer checks the original metadata database and immutable payloads,
-copies the workspace and committed active backups, and preserves generations
-and relative names. It refuses an existing target. It does not import cache
-entries, trash, release buckets, untracked files or runtime audit history.
-Retain the old store. Verify backup count, checksums and inference before
-switching. Rerun preprocessing and training to move from feature to features.
-If old metadata is unavailable, retrain in a fresh volume. Never promote a
-cache file, rename objects in place or rewrite a manifest by hand.
+Keep previous volumes and bucket prefixes separate. Old snapshots have no
+reference records. Start a fresh workspace and retrain before enabling
+registration or retention. An offline import cannot establish historical
+reference ownership.
