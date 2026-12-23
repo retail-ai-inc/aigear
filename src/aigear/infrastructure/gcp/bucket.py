@@ -16,7 +16,7 @@ def trash_rule(days):
 
 def merge_trash_lifecycle(rules, days):
     """Own only the exact trash/ + daysSinceCustomTime Delete rule shape."""
-    desired = trash_rule(days)
+    trash_rule(days)
     if not isinstance(rules, list) or any(not isinstance(rule, dict) for rule in rules):
         raise IntegrityError('Invalid bucket lifecycle rule list', phase='lifecycle')
     result = deepcopy(rules)
@@ -35,14 +35,13 @@ def merge_trash_lifecycle(rules, days):
             continue
         prefixes = condition.get('matchesPrefix')
         if (not isinstance(prefixes, list) or not prefixes or any(not isinstance(prefix, str) for prefix in prefixes)
-                or any('trash/'.startswith(prefix) or prefix.startswith('trash/') for prefix in prefixes)):
-            raise SnapshotConflict('An existing Delete rule overlaps managed trash', phase='lifecycle')
+                or any(root.startswith(prefix) or prefix.startswith(root)
+                       for prefix in prefixes for root in ('trash/', 'assets/', 'running/', 'runtime/'))):
+            raise SnapshotConflict('An existing Delete rule overlaps managed storage', phase='lifecycle')
     if len(owned) > 1:
         raise SnapshotConflict('Multiple managed trash lifecycle rules are ambiguous', phase='lifecycle')
     if owned:
-        result[owned[0]] = desired
-    else:
-        result.append(desired)
+        result.pop(owned[0])
     return result
 
 
@@ -58,7 +57,7 @@ class Bucket:
         self.location = location
         self.project_id = project_id
 
-    def ensure_trash_lifecycle(self, days):
+    def ensure_trash_lifecycle(self, days, *, remove_legacy=False):
         if days is None:
             return None
         trash_rule(days)
@@ -67,10 +66,12 @@ class Bucket:
             current = client.get_lifecycle()
             rules = merge_trash_lifecycle(current.rules, days)
             if rules == current.rules:
-                logger.info(f'Trash lifecycle already synchronized: {self.bucket_gs}, {days} days since Custom-Time')
+                logger.info(f'No managed Delete rule on {self.bucket_gs}')
                 return current
+            if not remove_legacy:
+                raise SnapshotConflict("Review trash inventory and confirm legacy rule removal", phase="lifecycle")
             result = client.update_lifecycle(rules, if_metageneration_match=current.metageneration)
-            logger.info(f'Trash lifecycle synchronized: {self.bucket_gs}, {days} days since Custom-Time')
+            logger.info(f'Removed legacy Delete rule on {self.bucket_gs}')
             return result
         finally:
             client.close()
@@ -83,8 +84,8 @@ class Bucket:
         try:
             current = client.get_lifecycle()
             expected = merge_trash_lifecycle(current.rules, days)
-            return (f'EXISTS [trash lifecycle: {days} days since Custom-Time]' if expected == current.rules
-                    else f'PARTIAL [trash lifecycle differs; expected {days} days since Custom-Time]')
+            return (f'EXISTS [explicit purge after {days} days]' if expected == current.rules
+                    else f'PARTIAL [legacy trash deletion enabled]')
         finally:
             client.close()
 
@@ -109,10 +110,19 @@ class Bucket:
             "add-iam-policy-binding",
             self.bucket_gs,
             f"--member=serviceAccount:{sa_email}",
-            "--role=roles/storage.admin",
+            "--role=roles/storage.objectAdmin",
             f"--project={self.project_id}",
         ]
         run_sh(command, check=True)
+
+    def grant_history_reader(self, sa_email):
+        """Read objects and update holders without write access to snapshot data."""
+        base = ["gcloud", "storage", "buckets", "add-iam-policy-binding", self.bucket_gs,
+                f"--member=serviceAccount:{sa_email}", f"--project={self.project_id}"]
+        run_sh([*base, "--role=roles/storage.objectViewer"], check=True)
+        prefix = f"projects/_/buckets/{self.bucket_name}/objects/runtime/references/"
+        run_sh([*base, "--role=roles/storage.objectAdmin",
+                f"--condition=expression=resource.name.startsWith('{prefix}'),title=aigear-references"], check=True)
 
     def describe(self):
         command = [

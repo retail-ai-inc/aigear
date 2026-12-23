@@ -98,28 +98,6 @@ class Assets:
                                                       backend="LocalGCSMock", reason="local_mode"))
         return SkippedAction(self.pipeline_version, **kwargs)
 
-    def publish(self, *, path=None, extra_files=None):
-        return self.publish_to_release_bucket(path=path, extra_files=extra_files)
-
-    def publish_to_release_bucket(self, *, path=None, extra_files=None):
-        if not self.bucket_on:
-            release_prefix(self.pipeline_version, path)
-            from aigear.management.release import publication_extras
-            publication_extras(extra_files)
-            return self._skip("publish")
-        from aigear.management.release import ReleaseManager
-        return self._with_terminal_recovery(lambda: ReleaseManager(self).publish(path=path, extra_files=extra_files))
-
-    def rollback(self, *, path=None):
-        return self.rollback_release(path=path)
-
-    def rollback_release(self, *, path=None):
-        if not self.bucket_on:
-            release_prefix(self.pipeline_version, path)
-            return self._skip("rollback")
-        from aigear.management.release import ReleaseManager
-        return self._with_terminal_recovery(lambda: ReleaseManager(self).rollback(path=path))
-
     def _with_terminal_recovery(self, action):
         try:
             result = action()
@@ -212,6 +190,7 @@ class Assets:
         prefix = snapshot_prefix(snapshot.location, snapshot.pipeline_version, snapshot.run_id, snapshot.run_started_at)
         phase = operation.phase if operation else 'idle'
         return SnapshotInfo(pipeline_version=self.pipeline_version, run_id=snapshot.run_id, location=snapshot.location,
+            sealed_at=snapshot.sealed_at, members=tuple(f.path for f in snapshot.committed_files()),
             uri=(f'gs://{self.bucket_name}/{prefix}' if self.bucket_on else str(local_member(self._bucket.bucket_path, prefix))), registered_at=snapshot.registered_at,
             included_steps=snapshot.included_steps, sealed=snapshot.sealed, committed=snapshot.committed,
             integrity_status='unverified', operation_status=phase if phase in {'idle', 'preparing', 'copying', 'moving', 'cleaning', 'incomplete', 'completed'} else 'incomplete',
@@ -223,10 +202,10 @@ class Assets:
         from .registration import Registration, validate
         tags = validate("", {}, {} if tags is None else tags)["tags"]
         values = self._logical_snapshots()
-        selected = [(s,op) for _,s,op in values if s.committed and (include_trash or s.location=='assets')]
+        selected = [(s,op) for _,s,op in values if s.committed and s.sealed and (include_trash or (s.location=='assets' and not op))]
         if not selected:
             return []
-        selected.sort(key=lambda item: (-item[0].registered_at.timestamp(),item[0].run_id))
+        selected.sort(key=lambda item: (item[0].sealed_at or item[0].registered_at, item[0].run_id), reverse=True)
         roots = {"trash" if s.location=="trash" else "runtime" for s,_ in selected}
         index = {m.name:m for root in roots for m in self._bucket.list_metadata(
             f"{root}/registrations/{self.pipeline_version}/")}
@@ -272,22 +251,17 @@ class Assets:
             meta, snapshot = target or next(value for value in copies if value[0].name == operation.source.object.key)
             result.append((meta, snapshot, operation))
         if result:
-            try:
-                workspace, _ = RunOwnership(self._bucket, self.pipeline_version).read()
-            except ExecutionConflict as exc:
-                if not isinstance(exc.cause, (ObjectNotFound, VersionMismatch)):
-                    raise
-                # A generation race affects supplemental progress only.
-                return result
+            workspace, _ = RunOwnership(self._bucket, self.pipeline_version).read()
             current = workspace.pending_operation
             if current:
                 source = current.source.manifest
-                if current.registration_data is not None and any(
-                        snapshot.run_id == source.last_run_id for _,snapshot,_ in result):
-                    raise OperationIncomplete("Registration metadata pending", operation_id=current.operation_id)
-                run_id = source.run_id if isinstance(source, SnapshotManifest) else None
+                run_id = source.run_id if isinstance(source, SnapshotManifest) else source.last_run_id
                 result = [(meta, snapshot, current if snapshot.run_id == run_id else operation)
                           for meta, snapshot, operation in result]
+        from .lineage import check_protection
+        for _, snapshot, operation in result:
+            if not operation and snapshot.sealed and snapshot.committed and snapshot.location == "assets":
+                check_protection(self._bucket, snapshot)
         return result
 
     def _begin_transfer(self, meta, snapshot, *, kind='retire', target=None):
@@ -350,6 +324,16 @@ class Assets:
                   'pipeline_version': self.pipeline_version, 'run_id': operation.source.manifest.run_id}
         logger.info('asset_transfer_started', extra=fields)
         try:
+            from .lineage import reference
+            run = operation.source.manifest.run_id
+            if operation.kind == "retire":
+                try:
+                    reference(self._bucket, self.pipeline_version, run, transition=("assets", "trash"))
+                except SnapshotConflict:
+                    state = reference(self._bucket, self.pipeline_version, run)
+                    if state["status"] == "assets" and state["holders"] and operation.phase == "preparing":
+                        self._clear_operation(operation)
+                    raise
             result = resume_transfer(self, operation)
         except Exception:
             logger.warning('asset_transfer_incomplete', extra={**fields, 'phase': operation.phase})
@@ -357,12 +341,19 @@ class Assets:
         logger.info('asset_transfer_completed', extra={**fields, 'phase': 'completed'})
         return result
 
+    def _check_lifecycle(self):
+        from aigear.infrastructure.gcp.bucket import merge_trash_lifecycle
+        rules = self._bucket.get_lifecycle().rules
+        if merge_trash_lifecycle(rules, 1) != rules:
+            raise SnapshotConflict("Remove legacy trash deletion before maintenance", phase="lifecycle")
+
     def retire(self, keep_latest, *, dry_run=False):
         if not self.bucket_on:
             RetirementResult(keep_latest=keep_latest, dry_run=dry_run)
             return self._skip("retire", keep_latest=keep_latest, dry_run=dry_run)
         if dry_run:
             return self._retire(keep_latest, dry_run=dry_run)
+        self._check_lifecycle()
         return self._with_terminal_recovery(lambda: self._retire(keep_latest, dry_run=dry_run))
 
     def _retire(self, keep_latest, *, dry_run=False):
@@ -409,12 +400,19 @@ class Assets:
         workspace, _ = ownership.read()
         protected = workspace.execution.run_id if workspace.execution and workspace.execution.status in {'running', 'waiting', 'finalizing'} else None
         snapshots = sorted([value for value in self._logical_snapshots() if value[1].location == 'assets' and value[1].committed],
-                           key=lambda value: (-value[1].registered_at.timestamp(), value[1].run_id))
+                           key=lambda value: (value[1].sealed_at or value[1].registered_at, value[1].run_id), reverse=True)
         planned = []
         for index, (meta, snapshot, pending) in enumerate(snapshots):
             item = RetirementItem(run_id=snapshot.run_id, uri=self._info(snapshot).uri,
                                   reason='active' if snapshot.run_id == protected or not snapshot.sealed else 'recent')
-            if index < keep_latest or snapshot.run_id == protected or not snapshot.sealed:
+            from .lineage import reference
+            holders = reference(self._bucket, self.pipeline_version, snapshot.run_id)["holders"]
+            item.owned_bytes = sum(o.size for o in snapshot.committed_files())
+            item.holders = holders
+            if holders:
+                item.reason = "protected: " + ", ".join(holders)
+                result.retained.append(item)
+            elif index < keep_latest or snapshot.run_id == protected or not snapshot.sealed:
                 result.retained.append(item)
             elif pending:
                 result.incomplete.append(item.model_copy(update={'reason': 'pending operation', 'operation_id': pending.operation_id}))
@@ -442,6 +440,14 @@ class Assets:
                     phase=operation.phase if operation else 'acquire', cause=exc, partial_result=result) from exc
         return result
 
+    def purge_trash(self, *, older_than_days, dry_run=True):
+        from .purge import purge
+        if type(older_than_days) is not int or older_than_days < 1 or type(dry_run) is not bool:
+            raise ValueError("Expected positive retention days and boolean dry_run")
+        if not self.bucket_on:
+            return self._skip("purge", dry_run=dry_run)
+        return purge(self, older_than_days, dry_run)
+
     def restore(self, run_id, *, target='assets'):
         if not self.bucket_on:
             identifier(run_id)
@@ -454,7 +460,7 @@ class Assets:
         identifier(run_id)
         if target not in {'assets', 'running'}:
             raise ValueError('Restore target must be assets or running')
-        if not self._trash_enabled():
+        if target == 'assets' and not self._trash_enabled():
             raise InvalidArtifact('Trash retention is disabled by the bucket configuration', phase='restore')
         ownership = self._ownership()
         workspace, generation = ownership.read()
@@ -471,7 +477,12 @@ class Assets:
             if (workspace.execution and workspace.execution.status in {'running', 'waiting', 'finalizing'}
                     and (target == 'running' or active_context(required=False) is None)):
                 raise ExecutionConflict('An active or waiting run prevents restoration', phase='restore')
-            matches = [(meta, snapshot) for meta, snapshot in self._snapshots(('trash',)) if snapshot.run_id == run_id]
+            if (target == 'running' and workspace.restored_from and workspace.restored_from.run_id == run_id
+                    and not workspace.execution and not workspace.last_run_id):
+                for name in workspace.steps:
+                    valid_step(workspace, name, self._bucket, workspace_prefix(self.pipeline_version))
+                return self._restore_result(run_id, target, workspace.restored_from.operation_id)
+            matches = [(meta, snapshot) for meta, snapshot in self._snapshots(('assets' if target == 'running' else 'trash',)) if snapshot.run_id == run_id]
             if not matches:
                 if target == 'running' and workspace.restored_from and workspace.restored_from.run_id == run_id:
                     if workspace.last_run_id is not None or workspace.execution is not None:
@@ -493,6 +504,11 @@ class Assets:
             if len(matches) != 1:
                 raise SnapshotConflict('Multiple trash sources disagree', phase='restore')
             meta, snapshot = matches[0]
+            if target == "running":
+                from .lineage import check_protection
+                from .registration import Registration
+                check_protection(self._bucket, snapshot)
+                Registration(self, run_id).load(snapshot)
             if target == 'assets':
                 operation = self._begin_transfer(meta, snapshot, kind='restore', target='assets')
             else:
@@ -540,7 +556,7 @@ class Assets:
 
     def get(self, run_id):
         identifier(run_id)
-        matches = [value for value in self.list(include_trash=True) if value.run_id == run_id]
+        matches = [value for value in self.list() if value.run_id == run_id]
         if not matches:
             raise SnapshotNotFound('Snapshot run was not found', phase='query')
         return matches[0]
@@ -569,16 +585,47 @@ class Assets:
         if (current.pending_operation.operation_id, current.pending_operation.progress_revision) != (
                 operation.operation_id, operation.progress_revision):
             raise ExecutionConflict('Workspace operation changed', phase='complete')
+        if operation.kind == "register" and operation.phase == "cleaning" and not operation.previous_targets:
+            from .lineage import protect
+            source = operation.source.manifest
+            protect(self._bucket, source.steps.values(), f"snapshot/{self.pipeline_version}/{source.last_run_id}", release=True)
+        if operation.kind == "restore" and operation.target == "assets":
+            from .lineage import reference
+            reference(self._bucket, self.pipeline_version, operation.source.manifest.run_id, transition=("trash", "assets"))
         current.pending_operation = None
         ownership._write(current, generation, 'operation-complete')
 
     @staticmethod
     def _is_complete_run(manifest):
-        execution = manifest.execution
-        return (execution is not None and manifest.last_run_id == execution.run_id
-                and execution.status == 'succeeded' and manifest.pending_step is None
-                and bool(execution.expected_steps)
-                and set(execution.expected_steps).issubset(execution.committed_steps))
+        run = manifest.execution
+        if not run or manifest.last_run_id != run.run_id:
+            return False
+        requested = manifest.runtime.requested_steps if manifest.runtime else run.requested_steps
+        if not requested or run.training_step not in requested or run.training_step not in run.output_steps:
+            return False
+        prefix = requested[:requested.index(run.training_step) + 1]
+        if run.committed_steps[:len(prefix)] != prefix:
+            return False
+        return all(name in manifest.steps and manifest.steps[name].producer_run_id == run.run_id
+                   and manifest.steps[name].status == "succeeded" and manifest.steps[name].outputs
+                   for name in prefix if name in run.output_steps)
+
+    @staticmethod
+    def _registration_steps(manifest):
+        from .manifest import ManagedInput
+        run = manifest.execution
+        prefix = run.committed_steps[:run.committed_steps.index(run.training_step) + 1]
+        needed = set(prefix).intersection(run.output_steps)
+        queue = list(needed)
+        while queue:
+            record = manifest.steps.get(queue.pop())
+            if not record:
+                raise InvalidArtifact("Missing production record", phase="register")
+            for edge in record.inputs:
+                if isinstance(edge, ManagedInput) and edge.step_name not in needed:
+                    needed.add(edge.step_name)
+                    queue.append(edge.step_name)
+        return {name: step for name, step in manifest.steps.items() if name in needed}
 
     def register(self, *, description=None, metrics=None, tags=None):
         from .registration import validate
@@ -616,12 +663,18 @@ class Assets:
         execution = manifest.execution
         if execution is None or manifest.last_run_id != execution.run_id:
             raise SnapshotNotFound('No completed run to register', phase='register')
-        if execution.status in {'running', 'waiting', 'finalizing'}:
+        if context is not None:
+            if (execution.status != "running" or not manifest.pending_step or manifest.pending_step.writes_started
+                    or context.step == execution.training_step):
+                raise ExecutionConflict("Use a Register Task after training commit, before any writes", phase="register")
+        elif execution.status in {'running', 'waiting', 'finalizing'}:
             raise ExecutionConflict('Registration requires a completed run', phase='register')
         if not self._is_complete_run(manifest):
-            raise InvalidArtifact('Registration requires a complete successful pipeline run', phase='register')
+            raise InvalidArtifact('Registration requires a complete successful prefix with committed training', phase='register')
         run_id = execution.run_id
-        selected = {name: step for name, step in manifest.steps.items() if step.outputs}
+        selected = self._registration_steps(manifest)
+        original = manifest
+        manifest = manifest.model_copy(update={"steps": selected})
         prefix = snapshot_prefix('assets', self.pipeline_version, run_id, manifest.execution.run_started_at)
         key = manifest_key(prefix)
         try:
@@ -677,8 +730,8 @@ class Assets:
         if data and previous and previous.sealed:
             operation.phase = "metadata"
             operation.target_manifest_generation = meta.generation
-        manifest.pending_operation = operation
-        ownership._write(manifest, generation, 'register-preparing')
+        original.pending_operation = operation
+        ownership._write(original, generation, 'register-preparing')
         if operation.phase == "metadata":
             return self._finish_registration(operation, previous, meta.generation)
         return self._resume_register(operation)
@@ -696,6 +749,8 @@ class Assets:
             record = Registration(self, snapshot.run_id)
             record.begin(operation.registration_data, operation.operation_id)
             data = record.finish(snapshot, generation)
+        from .lineage import reference
+        reference(self._bucket, self.pipeline_version, snapshot.run_id, create=True)
         self._clear_operation(operation)
         return self._info(snapshot).model_copy(update=data)
 
@@ -836,9 +891,16 @@ class Assets:
             else:
                 step.outputs = [ArtifactObject(path=o.path, generation=copies[o.path].generation, size=o.size, crc32c=o.crc32c) for o in step.outputs]
         current, _ = RunOwnership(self._bucket, self.pipeline_version).read()
+        if not current.pending_operation or (current.pending_operation.operation_id,
+                current.pending_operation.progress_revision) != (operation.operation_id, operation.progress_revision):
+            raise ExecutionConflict("Registration owner changed", phase="seal")
+        from .lineage import protect
+        protect(self._bucket, steps.values(), f"snapshot/{self.pipeline_version}/{execution.run_id}")
         target.steps, target.included_steps = steps, list(steps)
         target.committed, target.pending_operation = True, None
-        target.sealed = sealing or current.execution.status in {'finalizing', 'succeeded', 'failed'}
+        target.metadata_required = operation.registration_data is not None
+        target.sealed = True
+        target.sealed_at = datetime.now(timezone.utc)
         target.revision += 1
         target.updated_at = datetime.now(timezone.utc)
         for member in target.committed_files():

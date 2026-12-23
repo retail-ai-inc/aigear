@@ -25,7 +25,7 @@ class RealGCS(BucketABC):
         super().__init__(project_id, bucket_name)
         with storage_call("connect"):
             self.bucket_client = storage.Client(project_id)
-            self.bucket = self.bucket_client.get_bucket(bucket_name)
+            self.bucket = self.bucket_client.bucket(bucket_name)
         weakref.finalize(self, self.bucket_client.close)
 
     def close(self):
