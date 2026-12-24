@@ -390,7 +390,7 @@ def test_step_upload_never_reuses_another_attempt_staging(project, first_step_su
 
     assert ownership.read()[0].execution.status == 'failed'
     with pytest.raises(InvalidArtifact, match='complete successful'):
-        Assets('v1', project_id='project', bucket_name='train', bucket_on=False).register()
+        Assets('v1', project_id='project', bucket_name='train', bucket_on=False).register_snapshot()
     with workflow_step('v1', 'features', config):
         put(feature, 'x', b'new')
     assert feature.download('x').read_bytes() == b'new'

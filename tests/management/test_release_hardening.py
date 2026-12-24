@@ -19,7 +19,7 @@ from tests.management.test_delivery import cloud, snapshot
 
 
 def publish(a, data):
-    return a.register_to_release_gcs(asset_id=snapshot(a, {"model": data}))
+    return a.publish_model(asset_id=snapshot(a, {"model": data}))
 
 
 def remove(bucket, name):
@@ -71,22 +71,22 @@ def test_reader_conflict_no_intent(project):
     cfg, m, _ = project
     produce(cfg, m)
     a = AssetManager("v1", project_id="project", bucket_name="train")
-    snap = a.register()
+    snap = a.register_snapshot()
     with a.read_session(), pytest.raises(ExecutionConflict):
-        a.register(tags={"attempt": "rejected"})
+        a.register_snapshot(tags={"attempt": "rejected"})
     assert a.list() == [snap]
-    assert a.register(tags={"attempt": "ok"}).tags == {"attempt": "ok"}
+    assert a.register_snapshot(tags={"attempt": "ok"}).tags == {"attempt": "ok"}
 
 
 def test_source_identity_in_plan(cloud):
     a, _ = cloud
     first, second = [snapshot(a, {"m": b"identical"}) for _ in range(2)]
-    plan = a.register_to_release_gcs(asset_id=first, dry_run=True)
+    plan = a.publish_model(asset_id=first, dry_run=True)
     assert plan.root.asset_id == first and str(Path.cwd()) not in plan.model_dump_json()
     with pytest.raises(SnapshotConflict):
-        a.register_to_release_gcs(asset_id=second, expected_plan_id=plan.plan_id)
-    a.register_to_release_gcs(asset_id=first)
-    assert a.register_to_release_gcs(asset_id=second).status == "completed"
+        a.publish_model(asset_id=second, expected_plan_id=plan.plan_id)
+    a.publish_model(asset_id=first)
+    assert a.publish_model(asset_id=second).status == "completed"
 
 
 def test_oversized_preflight_no_writes(cloud, monkeypatch):
@@ -98,16 +98,16 @@ def test_oversized_preflight_no_writes(cloud, monkeypatch):
     monkeypatch.setattr("aigear.management.delivery.storage", SimpleNamespace(MANIFEST_LIMIT=300))
     for preview in [True, False]:
         with pytest.raises((InvalidArtifact, IntegrityError)):
-            a.register_to_release_gcs(dry_run=preview)
+            a.publish_model(dry_run=preview)
     assert not a._release_bucket.list_metadata("v1/")
 
 
 def test_v1_cannot_claim_v2_target(cloud):
     a, _ = cloud
     with pytest.raises(ValueError):
-        a.register_to_release_gcs(path="v2")
+        a.publish_model(path="v2")
     with pytest.raises(TypeError):
-        a.register_to_release_gcs(version="v2")
+        a.publish_model(version="v2")
 
 
 def test_linear_control_writes_and_scoped_listing(cloud, monkeypatch):
@@ -135,7 +135,7 @@ def test_linear_control_writes_and_scoped_listing(cloud, monkeypatch):
         for i in range(n):
             (root / f"m{i:03}").write_bytes(b"x")
         volumes.clear()
-        a.register_to_release_gcs(asset_id=snapshot(a, {f.name: f.read_bytes() for f in root.iterdir()}), path="v1/" + root.name)
+        a.publish_model(asset_id=snapshot(a, {f.name: f.read_bytes() for f in root.iterdir()}), path="v1/" + root.name)
         totals.append(sum(volumes))
     print("Control payloads", totals)
     assert totals[1] < 12 * totals[0]
@@ -154,11 +154,11 @@ def test_metadata_retry_is_bound_to_frozen_operation(project, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(a._bucket, "write_json", fail)
         with pytest.raises(OperationIncomplete) as err:
-            a.register(tags={"model": "lr"})
+            a.register_snapshot(tags={"model": "lr"})
     with pytest.raises(SnapshotConflict):
-        a.register(tags={"model": "other"})
+        a.register_snapshot(tags={"model": "other"})
     assert a.list() == []
-    snap = a.register()
+    snap = a.register_snapshot()
     assert snap.tags == {"model": "lr"}
     sidecar = a._bucket.read_json(f"runtime/registrations/v1/{snap.run_id}.json")
     assert sidecar["operation_id"] == err.value.operation_id
@@ -169,8 +169,8 @@ def test_sparse_metadata_does_not_probe_each_run(project, monkeypatch):
     cfg, manager, a = project
     for val in range(4):
         produce(cfg, manager, data=str(val).encode())
-        a.register()
-    last = a.register(tags={"algorithm": "lr"})
+        a.register_snapshot()
+    last = a.register_snapshot(tags={"algorithm": "lr"})
     orig = a._bucket.get_metadata
 
     def metadata(key):
@@ -226,14 +226,14 @@ def test_metadata_retry_rejects_replaced_manifest(project, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(Registration, "begin", fail)
         with pytest.raises(OperationIncomplete):
-            a.register(tags={"model": "lr"})
+            a.register_snapshot(tags={"model": "lr"})
     meta, _ = a._snapshots()[0]
     a._bucket.write_bytes(meta.name, a._bucket.read_bytes(meta.name), if_generation_match=meta.generation)
     with pytest.raises(SnapshotConflict, match="generation"):
-        a.register()
+        a.register_snapshot()
 
 
-def test_aborted_first_publish_releases_prefix(cloud, monkeypatch):
+def test_aborted_first_publish_models_prefix(cloud, monkeypatch):
     a, _ = cloud
 
     def fail(self):
@@ -243,7 +243,7 @@ def test_aborted_first_publish_releases_prefix(cloud, monkeypatch):
         patch.setattr(Publisher, "prepare", fail)
         with pytest.raises(SnapshotConflict):
             publish(a, b"invalidated")
-    a.register_to_release_gcs(path="v1/child")
+    a.publish_model(path="v1/child")
 
 
 def test_status_requires_frozen_plan_generation(cloud):

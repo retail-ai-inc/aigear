@@ -33,7 +33,7 @@ def produce(project, value):
     with workflow_step('v1', 'training', config):
         feature.download('scaler.pkl')
         model.get_local_path('model.pkl').write_bytes(b'model-' + value); model.upload('model.pkl')
-    assets.register()
+    assets.register_snapshot()
     assets.close()
 
 
@@ -45,13 +45,13 @@ def manifest(assets, prefix='v1'):
 def test_publish_maps_training_and_extra_files_backup_and_rollback_preserve_origins(project):
     config, feature, model, assets = project
     produce(project, b'one')
-    first = assets.register_to_release_gcs(extra_files=['feature/scaler.pkl'])
+    first = assets.publish_model(extra_files=['feature/scaler.pkl'])
     assert first.backup_uri is None
     assert {file.path for file in first.files} == {'model.pkl', 'scaler.pkl'}
     initial = manifest(assets)
-    assert assets.register_to_release_gcs(extra_files=['feature/scaler.pkl']).operation_id == first.operation_id
+    assert assets.publish_model(extra_files=['feature/scaler.pkl']).operation_id == first.operation_id
     produce(project, b'two')
-    second = assets.register_to_release_gcs(extra_files=['feature/scaler.pkl'])
+    second = assets.publish_model(extra_files=['feature/scaler.pkl'])
     backup = manifest(assets, 'backup/v1')
     assert second.backup_uri and backup.committed
     assert {file.source_object.key for file in backup.files} == {file.source_object.key for file in initial.files}
@@ -71,8 +71,8 @@ def test_publish_maps_training_and_extra_files_backup_and_rollback_preserve_orig
 def test_extra_file_removal_changes_release_and_full_backup_retains_scaler(project):
     config, feature, model, assets = project
     produce(project, b'one')
-    assets.register_to_release_gcs(extra_files=['feature/scaler.pkl'])
-    result = assets.register_to_release_gcs()
+    assets.publish_model(extra_files=['feature/scaler.pkl'])
+    result = assets.publish_model()
     assert [file.path for file in result.files] == ['model.pkl']
     with pytest.raises(ObjectNotFound):
         assets._release_bucket.get_metadata('v1/scaler.pkl')
@@ -83,8 +83,8 @@ def test_extra_file_removal_changes_release_and_full_backup_retains_scaler(proje
 
 def test_custom_path_requires_matching_rollback_path(project):
     produce(project, b'one'); assets = project[-1]
-    assets.register_to_release_gcs(path='v1/custom')
-    produce(project, b'two'); assets.register_to_release_gcs(path='v1/custom')
+    assets.publish_model(path='v1/custom')
+    produce(project, b'two'); assets.publish_model(path='v1/custom')
     with pytest.raises(ExecutionConflict):
         assets.rollback_release()
     assert assets.rollback_release(path='v1/custom').release_uri.endswith('/v1/custom')
@@ -95,19 +95,19 @@ def test_custom_path_requires_matching_rollback_path(project):
 def test_invalid_extra_selection_fails_before_writing_release(project, extra):
     produce(project, b'one'); assets = project[-1]
     with pytest.raises((ValueError, InvalidArtifact)):
-        assets.register_to_release_gcs(extra_files=extra)
+        assets.publish_model(extra_files=extra)
     assert not assets._release_bucket.list_metadata('v1/')
     assert assets._ownership().read()[0].pending_operation is None
 
 
 def test_missing_current_does_not_destroy_complete_backup_and_rollback_uses_create_only(project):
-    produce(project, b'one'); assets = project[-1]; assets.register_to_release_gcs()
-    produce(project, b'two'); assets.register_to_release_gcs()
+    produce(project, b'one'); assets = project[-1]; assets.publish_model()
+    produce(project, b'two'); assets.publish_model()
     backup_version = assets._release_bucket.get_metadata('backup/v1/manifest.json').generation
     current = assets._release_bucket.get_metadata('v1/model.pkl')
     assets._release_bucket.delete('v1/model.pkl', if_generation_match=current.generation)
     with pytest.raises((InvalidArtifact, ObjectNotFound)):
-        assets.register_to_release_gcs()
+        assets.publish_model()
     assert assets._release_bucket.get_metadata('backup/v1/manifest.json').generation == backup_version
     assets.rollback_release()
     assert assets._release_bucket.read_bytes('v1/model.pkl') == b'model-one'
@@ -121,7 +121,7 @@ def test_missing_current_does_not_destroy_complete_backup_and_rollback_uses_crea
                                   'candidate_copy', 'obsolete_cleanup', 'final_commit'])
 @pytest.mark.parametrize('after', [False, True])
 def test_publication_stages_resume_one_fixed_operation_with_complete_backup(project, monkeypatch, stage, after):
-    produce(project, b'one'); assets = project[-1]; assets.register_to_release_gcs(extra_files=['feature/scaler.pkl'])
+    produce(project, b'one'); assets = project[-1]; assets.publish_model(extra_files=['feature/scaler.pkl'])
     produce(project, b'two')
     release, source = assets._release_bucket, assets._bucket
     methods = {(id(client), name): getattr(client, name) for client, name in
@@ -151,7 +151,7 @@ def test_publication_stages_resume_one_fixed_operation_with_complete_backup(proj
     for client, name in [(release, 'write_bytes'), (release, 'copy_blob'), (release, 'delete'), (source, 'copy_blob')]:
         monkeypatch.setattr(client, name, wrap(client, name))
     with pytest.raises(OperationIncomplete) as failure:
-        assets.register_to_release_gcs()  # Removing scaler is a real change and tests obsolete-file cleanup.
+        assets.publish_model()  # Removing scaler is a real change and tests obsolete-file cleanup.
     assert faulted and failure.value.operation_id and failure.value.cause
     result = assets.resume_release(failure.value.operation_id)
     assert result.operation_id == failure.value.operation_id
@@ -165,8 +165,8 @@ def test_publication_stages_resume_one_fixed_operation_with_complete_backup(proj
 
 @pytest.mark.parametrize('after', [False, True])
 def test_rollback_copy_interruption_keeps_backup_and_is_resumable(project, monkeypatch, after):
-    produce(project, b'one'); assets = project[-1]; assets.register_to_release_gcs(extra_files=['feature/scaler.pkl'])
-    produce(project, b'two'); assets.register_to_release_gcs()
+    produce(project, b'one'); assets = project[-1]; assets.publish_model(extra_files=['feature/scaler.pkl'])
+    produce(project, b'two'); assets.publish_model()
     source = assets._release_bucket
     before = source.get_metadata('backup/v1/manifest.json').generation
     original = source.copy_blob
@@ -195,7 +195,7 @@ def test_no_running_fallback(project):
         model.get_local_path("model").write_bytes(b"unregistered")
         model.upload("model")
     with pytest.raises(SnapshotNotFound):
-        assets.register_to_release_gcs()
+        assets.publish_model()
 
 
 def test_attempt_links_delivery_before_execution(project, monkeypatch):
@@ -211,8 +211,8 @@ def test_attempt_links_delivery_before_execution(project, monkeypatch):
 
     monkeypatch.setattr(Publisher, "execute", inspect)
     with workflow_step("v1", "release", config):
-        first = assets.register_to_release_gcs()
-        assert assets.register_to_release_gcs().operation_id == first.operation_id
+        first = assets.publish_model()
+        assert assets.publish_model().operation_id == first.operation_id
     assert not assets._release_bucket.list_metadata("backup/")
 
 
@@ -232,7 +232,34 @@ def test_unlinked_delivery_cannot_resume(project, monkeypatch):
         patch.setattr(Publisher, "save", interrupted)
         with pytest.raises(OSError):
             with workflow_step("v1", "release", config):
-                assets.register_to_release_gcs()
+                assets.publish_model()
     with pytest.raises(ExecutionConflict, match="Unlinked"):
         assets.resume_release(operations[0], confirm_stopped=lambda _: True)
     assert not assets._release_bucket.list_metadata("v1/")
+
+
+def test_publish_model_explicit_files_exclude_other_training_outputs(project):
+    config, feature, model, assets = project
+    with workflow_step("v1", "training", config):
+        for scope, name in [(model, "model.pkl"), (model, "debug.txt"), (feature, "scaler.pkl")]:
+            scope.get_local_path(name).write_bytes(name.encode())
+            scope.upload(name)
+        assets.register_snapshot()
+    paths = ["training/model.pkl", "feature/scaler.pkl"]
+    assets.publish_model(extra_files=["feature/scaler.pkl"])
+    assert len(manifest(assets).files) == 3
+    plan = assets.publish_model(files=paths, dry_run=True)
+    assert {item.path for item in plan.files} == {"model.pkl", "scaler.pkl"}
+    assets.publish_model(files=paths[::-1], expected_plan_id=plan.plan_id)
+    assert set(assets.release_files_path()) == {"model.pkl", "scaler.pkl"}
+    assets.close()
+    with pytest.raises(ObjectNotFound):
+        assets._release_bucket.get_metadata("v1/debug.txt")
+    with pytest.raises(InvalidArtifact):
+        assets.publish_model(files=["training/missing.pkl"])
+    with pytest.raises(ValueError):
+        assets.publish_model(files=paths, extra_files=[])
+    with pytest.raises(ValueError):
+        assets.publish_model(files=[])
+    assets.rollback_release()
+    assert len(manifest(assets).files) == 3

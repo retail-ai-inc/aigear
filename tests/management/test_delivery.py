@@ -30,29 +30,29 @@ def snapshot(a, files):
         for name, data in files.items():
             scope.get_local_path(name).write_bytes(data)
             scope.upload(name)
-    return a.register().asset_id
+    return a.register_snapshot().asset_id
 
 
 def publish_file(a, f):
-    return a.register_to_release_gcs(asset_id=snapshot(a, {f.name: f.read_bytes()}))
+    return a.publish_model(asset_id=snapshot(a, {f.name: f.read_bytes()}))
 
 
 def test_snapshot_and_metadata(cloud):
     a, gcs = cloud
     run = snapshot(a, {"x": b"data"})
-    snap = a.register(description="baseline", tags={"a": "1", "b": "2"}, metrics={"x": 0.95})
-    assert a.register() == snap == a.list(tags={"a": "1"})[0]
+    snap = a.register_snapshot(description="baseline", tags={"a": "1", "b": "2"}, metrics={"x": 0.95})
+    assert a.register_snapshot() == snap == a.list(tags={"a": "1"})[0]
     with pytest.raises(SnapshotConflict):
-        a.register(description="different")
+        a.register_snapshot(description="different")
     before = gcs.sequence
-    plan = a.register_to_release_gcs(asset_id=run, dry_run=True)
+    plan = a.publish_model(asset_id=run, dry_run=True)
     assert before == gcs.sequence
     newer = snapshot(a, {"x": b"new"})
     with pytest.raises(SnapshotConflict):
-        a.register_to_release_gcs(expected_plan_id=plan.plan_id)
-    a.register_to_release_gcs(asset_id=run, expected_plan_id=plan.plan_id)
+        a.publish_model(expected_plan_id=plan.plan_id)
+    a.publish_model(asset_id=run, expected_plan_id=plan.plan_id)
     assert read_release(a._release_bucket, "v1").files["x"] == b"data"
-    a.register_to_release_gcs(asset_id=newer)
+    a.publish_model(asset_id=newer)
     assert read_release(a._release_bucket, "v1").files["x"] == b"new"
     assert not a.retire(1).retired
     assert a.get(run).tags == snap.tags
@@ -75,14 +75,14 @@ def test_snapshot_and_metadata(cloud):
 def test_bad_registration_no_io(cloud, metadata):
     a, gcs = cloud
     with pytest.raises(ValueError):
-        a.register(**metadata)
+        a.register_snapshot(**metadata)
     assert not gcs.objects
 
 
 def test_registration_lost_response(project, monkeypatch):
     config, manager, a = project
     produce(config, manager)
-    a.register()
+    a.register_snapshot()
     write = a._bucket.write_json
 
     def fault(key, value, **options):
@@ -93,9 +93,9 @@ def test_registration_lost_response(project, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(a._bucket, "write_json", fault)
         with pytest.raises(OSError):
-            a.register(description="baseline")
+            a.register_snapshot(description="baseline")
     assert a.list() == []
-    assert a.register(description="baseline") == a.register()
+    assert a.register_snapshot(description="baseline") == a.register_snapshot()
 
 
 def test_staging_failure_and_relocated_resume(cloud, tmp_path, monkeypatch):
@@ -110,7 +110,7 @@ def test_staging_failure_and_relocated_resume(cloud, tmp_path, monkeypatch):
 
         patch.setattr(a._bucket, "copy_blob", fail)
         with pytest.raises(OperationIncomplete) as error:
-            a.register_to_release_gcs(asset_id=run)
+            a.publish_model(asset_id=run)
     operation = error.value.operation_id
     assert not a._release_bucket.list_metadata("v1/")
     f.write_bytes(b"changed")
@@ -132,7 +132,7 @@ def test_crash_requires_proof(cloud, tmp_path, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(a._bucket, "copy_blob", crash)
         with pytest.raises(KeyboardInterrupt):
-            a.register_to_release_gcs(asset_id=run)
+            a.publish_model(asset_id=run)
     op = a._release_bucket.read_json("_aigear/releases/targets.json")["targets"]["v1"]
     owner = a.release_status(op)["owner"]
     with pytest.raises(ExecutionConflict):
@@ -185,7 +185,7 @@ def test_resume_offline(cloud, tmp_path, monkeypatch, key):
         with pytest.raises(OperationIncomplete) as failure:
             publish_file(a, f)
     with pytest.raises(ExecutionConflict):
-        a.register_to_release_gcs(path="v1/child")
+        a.publish_model(path="v1/child")
     f.unlink()
     op = failure.value.operation_id
     assert a.resume_release(op).operation_id == op
@@ -203,7 +203,7 @@ def test_removed_sources_fail_closed(cloud, arg, capsys):
     assert "sensitive" not in capsys.readouterr().out
     assert not hasattr(a, "publish_to_release_bucket") and not hasattr(a, "publish")
     with pytest.raises(TypeError):
-        a.register_to_release_gcs(source="gs://other/key")
+        a.publish_model(source="gs://other/key")
 
 
 def test_local_skip(tmp_path, monkeypatch, capsys):
@@ -219,14 +219,14 @@ def test_unmanaged_target_and_generation_drift_fail_before_writes(cloud, tmp_pat
     f = tmp_path / "m"
     f.write_bytes(b"model")
     publish_file(a, f)
-    a.register_to_release_gcs()
+    a.publish_model()
     a._release_bucket.write_bytes("v1/m", b"model")
     before = gcs.sequence
     with pytest.raises(IntegrityError):
-        a.register_to_release_gcs()
+        a.publish_model()
     assert gcs.sequence == before
     a._release_bucket.write_bytes("new/unmanaged", b"keep")
     before = gcs.sequence
     with pytest.raises(ExecutionConflict):
-        a.register_to_release_gcs(path="v1/new")
+        a.publish_model(path="v1/new")
     assert gcs.sequence == before

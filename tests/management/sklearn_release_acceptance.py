@@ -35,7 +35,7 @@ def evaluate(paths):
 
 def register(version):
     with AssetManager.from_config(version) as assets:
-        return assets.register(tags={"algorithm": "logistic_regression"})
+        return assets.register_snapshot(tags={"algorithm": "logistic_regression"})
 
 
 def evaluate_snapshot(version):
@@ -47,7 +47,7 @@ def evaluate_snapshot(version):
         paths = {MODEL: assets.switch(AssetType.TRAINING).download(MODEL, **options),
                  SCALER: assets.switch(AssetType.FEATURES).download(SCALER, **options)}
         score = evaluate(paths)
-        plan = assets.register_to_release_gcs(asset_id=root.asset_id, extra_files=[EXTRA], dry_run=True)
+        plan = assets.publish_model(asset_id=root.asset_id, extra_files=[EXTRA], dry_run=True)
         inputs = context.current()[0].pending_step.inputs
         members = sorted([edge.observed_object.key, edge.observed_object.generation] for edge in inputs)
         if members != sorted([f.source.key, f.source.generation] for f in plan.files):
@@ -71,13 +71,13 @@ def publish(version, expected_run=None):
                 or report["passed"] is not True):
             raise ValueError("Stale evaluation")
         options = dict(asset_id=report["asset_id"], extra_files=[EXTRA])
-        plan = assets.register_to_release_gcs(**options, dry_run=True)
+        plan = assets.publish_model(**options, dry_run=True)
         if (plan.root.version != version or plan.root.asset_id != report["asset_id"]
                 or plan.root.generation != report["generation"] or plan.plan_id != report["plan_id"]
                 or sorted([f.source.key, f.source.generation] for f in plan.files) != report["members"]):
             raise ValueError("Evaluation no longer matches release")
-        result = assets.register_to_release_gcs(**options, expected_plan_id=report["plan_id"])
-        assert result.operation_id == assets.register_to_release_gcs(**options).operation_id
+        result = assets.publish_model(**options, expected_plan_id=report["plan_id"])
+        assert result.operation_id == assets.publish_model(**options).operation_id
         print("delivery", result.operation_id, report)
 
 
@@ -102,7 +102,7 @@ def benchmark_shards(config):
             for index in range(100):
                 scope.get_local_path(str(index)).write_bytes(bytes([index]))
                 scope.upload(str(index))
-        root = writer.register()
+        root = writer.register_snapshot()
         calls = []
         request = AuthorizedSession.request
 

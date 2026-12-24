@@ -25,7 +25,7 @@ def project(tmp_path, monkeypatch):
         with workflow_step('v1', 'training', config):
             feature.get_local_path('scaler.json').write_bytes(json.dumps({'version': version}).encode()); feature.upload('scaler.json')
             model.get_local_path('model.json').write_bytes(json.dumps({'version': version}).encode() if valid else b'invalid-json'); model.upload('model.json')
-        assets.register_to_release_gcs(asset_id=assets.register().asset_id, extra_files=['feature/scaler.json'])
+        assets.publish_model(asset_id=assets.register_snapshot().asset_id, extra_files=['feature/scaler.json'])
     publish(1)
     return assets, publish
 

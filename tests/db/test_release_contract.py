@@ -18,7 +18,7 @@ def test_publish_backup_and_rollback_use_same_cross_bucket_backend_contract(stor
     for content in [b'one', b'two']:
         with asset_runtime.workflow_step('v1', 'training', SimpleNamespace()):
             manager.get_local_path('model').write_bytes(content); manager.upload('model')
-        assets.register_to_release_gcs(asset_id=assets.register().asset_id)
+        assets.publish_model(asset_id=assets.register_snapshot().asset_id)
     assert release.read_bytes('v1/model') == b'two'
     assert release.read_bytes('backup/v1/model') == b'one'
     backup_generation = release.get_metadata('backup/v1/manifest.json').generation

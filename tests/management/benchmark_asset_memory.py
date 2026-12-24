@@ -29,7 +29,7 @@ def measure(size):
                         stream.truncate(size << 20)
                     scope.upload("large")
                 assert scope.download("large") == path
-                snapshot = manager.register()
+                snapshot = manager.register_snapshot()
                 assert (Path(snapshot.uri) / "training/large").stat().st_size == size << 20
             print((process.memory_info().peak_wset - before) / 2**20)
         finally:

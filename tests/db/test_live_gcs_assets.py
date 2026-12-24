@@ -84,8 +84,8 @@ def test_isolated_lineage_release_and_restore(monkeypatch):
                     scope = manager.switch(category)
                     scope.get_local_path(name).write_bytes(payload)
                     scope.upload(name)
-            result = manager.register()
-            assert manager.register() == result
+            result = manager.register_snapshot()
+            assert manager.register_snapshot() == result
             print("snapshot", manager.pipeline_version, result.asset_id, result.members, flush=True)
             return result.asset_id
 
@@ -107,18 +107,18 @@ def test_isolated_lineage_release_and_restore(monkeypatch):
         assert not a.retire(1, dry_run=True).planned
         assert b.get(root).members == ("training/model",)
         choice = dict(asset_id=root, extra_files=["features/a-scaler"])
-        plan = b.register_to_release_gcs(**choice, dry_run=True)
+        plan = b.publish_model(**choice, dry_run=True)
         assert plan.files[0].source.version == one and plan.root.version == two
-        result = b.register_to_release_gcs(**choice, expected_plan_id=plan.plan_id)
-        assert b.register_to_release_gcs(**choice).operation_id == result.operation_id
+        result = b.publish_model(**choice, expected_plan_id=plan.plan_id)
+        assert b.publish_model(**choice).operation_id == result.operation_id
         with b.read_release_files() as group:
             assert group.files["model"].read_bytes() == b"C" and group.files["a-scaler"].read_bytes() == b"A"
         third = produce(a, b"D")
-        plan_b = a.register_to_release_gcs(asset_id=second, dry_run=True)
-        a.register_to_release_gcs(asset_id=third)
+        plan_b = a.publish_model(asset_id=second, dry_run=True)
+        a.publish_model(asset_id=third)
         # A failed execution pins its selected snapshot until the caller closes.
         with AssetManager(one, **opts) as caller, pytest.raises(SnapshotConflict):
-            caller.register_to_release_gcs(asset_id=second, expected_plan_id=plan_b.plan_id)
+            caller.publish_model(asset_id=second, expected_plan_id=plan_b.plan_id)
         assert reference(a._bucket, one, second)["holders"] == []
         assert [item.run_id for item in a.retire(1).retired] == [second]
         with pytest.raises(SnapshotNotFound):

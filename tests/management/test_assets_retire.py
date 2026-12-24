@@ -28,7 +28,7 @@ def project(tmp_path, monkeypatch):
             for name in ['x', 'y']:
                 manager.get_local_path(name).write_bytes(f'features-{count}-{name}'.encode())
                 manager.upload(name)
-        snapshots.append(assets.register())
+        snapshots.append(assets.register_snapshot())
     return assets, snapshots, config, manager
 
 

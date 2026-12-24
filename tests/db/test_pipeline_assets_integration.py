@@ -49,7 +49,7 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     assert assets.list() == []
     e = ownership.read()[0].execution
     ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=True, seal=assets._seal_run)
-    first = assets.register()
+    first = assets.register_snapshot()
     assert first.sealed
     for key in ['AIGEAR_OWNER_TOKEN', 'AIGEAR_STEP_ATTEMPT_TOKEN', 'AIGEAR_RUN_ID', 'AIGEAR_PIPELINE_VERSION',
                 'AIGEAR_STEP_NAME', 'AIGEAR_TRAIN_BUCKET']:
@@ -62,7 +62,7 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
             feature.download('scaler.json')
             save(model, 'model.json', version)
     local_pair(2)
-    newer = assets.register()
+    newer = assets.register_snapshot()
     before = ownership.read()[0]
     plan = assets.retire(1, dry_run=True)
     assert plan.planned[0].run_id == initial.run_id and plan.retired == []
@@ -78,7 +78,7 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     with pytest.raises(ExecutionConflict): ownership.acquire(initial.run_id, initial.run_started_at)
     assert json.loads(feature.download('scaler.json').read_bytes())['version'] == 1
     assert json.loads(model.download('model.json').read_bytes())['version'] == 1
-    first_release = assets.register_to_release_gcs(asset_id=initial.run_id, extra_files=['feature/scaler.json'])
+    first_release = assets.publish_model(asset_id=initial.run_id, extra_files=['feature/scaler.json'])
     def consume():
         bundle = read_release(release, 'v1')
         return (json.loads(bundle.files['model.json'])['version'], json.loads(bundle.files['scaler.json'])['version'])
@@ -86,8 +86,8 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     assert current == (1, 1)
     assert {file.producer_run_id for file in first_release.files} == {initial.run_id}
     local_pair(3)
-    third = assets.register()
-    assets.register_to_release_gcs(asset_id=third.run_id, extra_files=['feature/scaler.json'])
+    third = assets.register_snapshot()
+    assets.publish_model(asset_id=third.run_id, extra_files=['feature/scaler.json'])
     current = consume()
     assert current == (3, 3)
     backup_version = release.get_metadata('backup/v1/manifest.json').generation

@@ -26,14 +26,14 @@ def project(tmp_path, monkeypatch):
     with workflow_step('v1', 'training', config):
         feature.download('x')
         model.get_local_path('model').write_bytes(b'original-model'); model.upload('model')
-    original = assets.register()
+    original = assets.register_snapshot()
     with workflow_step('v1', 'features', config, training_step='features'):
         feature.get_local_path('x').write_bytes(b'new-feature'); feature.upload('x')
     with workflow_step('v1', 'training', config):
         feature.download('x')
         model.get_local_path('model').write_bytes(b'new-model'); model.upload('model')
         model.get_local_path('extra').write_bytes(b'new-extra'); model.upload('extra')
-    newer = assets.register()
+    newer = assets.register_snapshot()
     assets.retire(1)
     return config, feature, model, assets, original, newer
 
@@ -221,7 +221,7 @@ def test_running_restore_handles_old_file_directory_shape_changes(tmp_path, monk
     for content in [b'original', b'newer']:
         with workflow_step('v1', 'features', config, training_step='features'):
             manager.get_local_path(source_name).write_bytes(content); manager.upload(source_name)
-        snapshots.append(assets.register())
+        snapshots.append(assets.register_snapshot())
     assets.retire(1)
     ownership = RunOwnership(manager.bucket_client, 'v1')
     workspace, generation = ownership.read()

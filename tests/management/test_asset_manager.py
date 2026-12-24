@@ -46,12 +46,12 @@ def test_switch_is_pure(config, tmp_path):
     for members in ({}, {"A": "x", "B": "x"}):
         with pytest.raises(ValueError):
             AssetManager.from_config("v1", asset_type_enum=StrEnum("Bad", members))
-    for op in (manager.register_to_release_gcs, manager.rollback_release, lambda: manager.restore("r"), lambda: manager.retire(1)):
+    for op in (manager.publish_model, manager.rollback_release, lambda: manager.restore("r"), lambda: manager.retire(1)):
         result = op()
         assert result.status is AssetActionStatus.SKIPPED and result.reason == "local_mode"
         assert result.release_uri is None
     with pytest.raises(ValueError):
-        manager.register_to_release_gcs(extra_files=["training/../x"])
+        manager.publish_model(extra_files=["training/../x"])
     assert not list(tmp_path.iterdir())
 
 
@@ -67,8 +67,8 @@ def test_local_space_and_provenance(config, tmp_path):
                 assert scope.upload("nested/x") == str(path)
                 assert not scope.exists("nested/x")
         if i in (0, 9):
-            snap = manager.register()
-            assert snap == manager.register()
+            snap = manager.register_snapshot()
+            assert snap == manager.register_snapshot()
             assert "status" not in snap.model_dump()
             assert snap.uri == str(tmp_path / "asset/train/assets/v1" / snap.run_id)
     backups = Assets("v1", bucket_name="train", bucket_on=False).list(include_trash=True)
@@ -110,8 +110,8 @@ def test_cloud_streams_each_time_and_releases_group(config, monkeypatch):
         path.write_bytes(b"bad")
         assert scope.download("x").read_bytes() == b"model"
         assert calls == [scope.get_metadata("x").generation] * 2
-        manager.register()
-        assert manager.register_to_release_gcs().status == "completed"
+        manager.register_snapshot()
+        assert manager.publish_model().status == "completed"
         with read_release_files(manager._release_bucket, "v1") as group:
             assert group.files["x"].read_bytes() == b"model"
         assert not group.files["x"].exists()
@@ -173,7 +173,7 @@ def test_failed_registration_preserves_prior_backup(config, monkeypatch):
                 scope.get_local_path(name).write_bytes(bytes([i]))
                 scope.upload(name)
         if i == 0:
-            first = manager.register()
+            first = manager.register_snapshot()
     copy = manager._bucket.copy_blob
 
     def fail_second(source, *args, **kwargs):
@@ -185,10 +185,10 @@ def test_failed_registration_preserves_prior_backup(config, monkeypatch):
     with monkeypatch.context() as patch:
         patch.setattr(manager._bucket, "copy_blob", fail_second)
         with pytest.raises(OperationIncomplete):
-            manager.register()
+            manager.register_snapshot()
     assert manager.list() == [first]
     assert len(list(manager._bucket.bucket_path.glob("assets/v1/*/metrics/a"))) == 1
-    assert manager.register().run_id != first.run_id
+    assert manager.register_snapshot().run_id != first.run_id
 
 
 @pytest.mark.parametrize("failure", ["checksum", "interrupted", "replacement"])
@@ -228,7 +228,7 @@ def test_custom_category_lifecycle_without_enum(config, monkeypatch):
                 scope = manager.switch(Custom.OTHER)
                 scope.get_local_path("x").write_bytes(bytes([i]))
                 scope.upload("x")
-        record = plain.register()
+        record = plain.register_snapshot()
         if not i:
             first = record.run_id
     assert len(plain.list()) == 2
@@ -326,7 +326,7 @@ if sys.argv[1] == "install":
         install(self, *args)
         os._exit(42)
     _Transaction.install = interrupted
-    manager.register()
+    manager.register_snapshot()
 else:
     client = manager._bucket
     name = "running/v1/training/model"
@@ -341,7 +341,7 @@ else:
     result = subprocess.run([sys.executable, "-c", script, operation], cwd=tmp_path, timeout=40)
     assert result.returncode == 42
     if operation == "install":
-        assert manager.register().committed
+        assert manager.register_snapshot().committed
         assert len(manager.list()) == 1
     else:
         with pytest.raises(ObjectNotFound):
@@ -416,7 +416,7 @@ def test_cross_version_lineage_and_registration(config, monkeypatch, cloud):
             with workflow_step("v1", "training", config):
                 features.get_local_path("x").write_bytes(data)
                 features.upload("x")
-            roots.append(first.register().asset_id)
+            roots.append(first.register_snapshot().asset_id)
         model = second.switch(AssetType.TRAINING)
         reader = second.switch(AssetType.FEATURES)
         def execute(step):
@@ -432,7 +432,7 @@ def test_cross_version_lineage_and_registration(config, monkeypatch, cloud):
                 model.get_local_path("model").write_bytes(b"result")
                 model.upload("model")
             elif step == "register":
-                assert second.register().sealed
+                assert second.register_snapshot().sealed
             else:
                 assert model.download("model", source=AssetLocation.ASSETS).read_bytes() == b"result"
         run_local_pipeline("v2", config, ["training", "register", "evaluate"], execute)
@@ -456,22 +456,22 @@ def test_qualified_upstream_first_and_default_root(config, monkeypatch):
                 for path in ["x", "a-scaler"]:
                     scope.get_local_path(path).write_bytes(payload)
                     scope.upload(path)
-            roots.append(first.register().asset_id)
+            roots.append(first.register_snapshot().asset_id)
         with workflow_step("v2", "training", config):
             for run in roots:
                 second.switch("features").download("x", source=AssetLocation.ASSETS, version="v1", asset_id=run)
             model = second.switch("training")
             model.get_local_path("z-model").write_bytes(b"model")
             model.upload("z-model")
-        root = second.register()
+        root = second.register_snapshot()
         with pytest.raises(InvalidArtifact):
-            second.register_to_release_gcs(extra_files=["features/a-scaler"], dry_run=True)
+            second.publish_model(extra_files=["features/a-scaler"], dry_run=True)
         options = dict(extra_files=[dict(path="features/a-scaler", version="v1", asset_id=roots[0])])
-        plan = second.register_to_release_gcs(**options, dry_run=True)
+        plan = second.publish_model(**options, dry_run=True)
         assert plan.root.asset_id == root.asset_id and plan.root.version == "v2"
         assert plan.files[0].source.snapshot_id == roots[0]
-        result = second.register_to_release_gcs(**options, expected_plan_id=plan.plan_id)
-        assert second.register_to_release_gcs(**options).operation_id == result.operation_id
+        result = second.publish_model(**options, expected_plan_id=plan.plan_id)
+        assert second.publish_model(**options).operation_id == result.operation_id
         with second.read_release_files() as group:
             assert group.manifest.root == plan.root
             assert group.files["a-scaler"].read_bytes() == b"a"
@@ -491,7 +491,7 @@ def test_shards_one_selection_and_holder(config, monkeypatch):
             for index in range(100):
                 scope.get_local_path(str(index)).write_bytes(bytes([index]))
                 scope.upload(str(index))
-        root = manager.register()
+        root = manager.register_snapshot()
         calls = []
         original = Assets._logical_snapshots
         def count(self):
@@ -528,7 +528,7 @@ def test_ten_layers_retain_direct_edges_only(config, monkeypatch):
                     assert scope.download(str(i-1), source=AssetLocation.ASSETS).read_bytes() == bytes([i-1])
                 scope.get_local_path(str(i)).write_bytes(bytes([i]))
                 scope.upload(str(i))
-            snap = assets.register()
+            snap = assets.register_snapshot()
             ids.append(snap.asset_id)
             meta, fixed = next(row for row in assets._snapshots() if row[1].run_id == snap.asset_id)
             sizes.append(meta.size)
@@ -539,3 +539,238 @@ def test_ten_layers_retain_direct_edges_only(config, monkeypatch):
         assert max(sizes[1:]) < 2 * min(sizes[1:])
         assert "snapshot/v1/" + ids[1] in reference(assets._bucket, "v1", ids[0])["holders"]
         print("manifest sizes", sizes)
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_inline_training_release(config, monkeypatch, cloud):
+    from aigear.management.asset_errors import ExecutionConflict, InvalidArtifact
+
+    if cloud:
+        GCSService(monkeypatch)
+    config.gcp.bucket.on = cloud
+    with AssetManager.from_config("v1") as manager:
+        with workflow_step("v1", "training", config):
+            for category, name in [("features", "scaler"), ("training", "model")]:
+                scope = manager.switch(category)
+                scope.get_local_path(name).write_bytes(name.encode())
+                scope.upload(name)
+            if cloud:
+                with pytest.raises(InvalidArtifact):
+                    manager.publish_model()
+            snapshot = manager.register_snapshot()
+            with pytest.raises(ExecutionConflict):
+                scope.get_local_path("late")
+            assert snapshot.sealed and manager.register_snapshot() == snapshot
+            manager.publish_model(extra_files=["features/scaler"])
+        assert manager.register_snapshot() == snapshot
+    with AssetManager.from_config("v1") as reader:
+        from aigear.management.asset_errors import MissingArtifact
+        scaler, model = reader.release_files_path("features/scaler", "model")
+        assert (scaler.read_bytes(), model.read_bytes()) == (b"scaler", b"model")
+        assert reader.release_files_path("model", "scaler") == (model, scaler)
+        assert reader.release_files_path(model.name) == model
+        assert reader.release_files_path() == {"model": model, "scaler": scaler}
+        with pytest.raises(MissingArtifact):
+            reader.release_files_path("model", "absent")
+        with pytest.raises(InvalidAssetPath):
+            reader.release_files_path("../model")
+        assert model.exists() and scaler.exists()
+    assert not model.exists() and not scaler.exists()
+
+    with pytest.raises(RuntimeError, match="decode"):
+        with AssetManager.from_config("v1") as reader:
+            temporary = reader.release_files_path("model")
+            assert temporary.exists()
+            raise RuntimeError("decode")
+    assert not temporary.exists()
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+@pytest.mark.parametrize("mode", ["files", "directory"])
+def test_manual_snapshot(config, tmp_path, monkeypatch, cloud, mode):
+    if cloud:
+        GCSService(monkeypatch)
+    config.gcp.bucket.on = cloud
+    root = tmp_path / "manual"
+    paths = {"training/nested/model.pkl": root / "training/nested/model.pkl",
+             "features/scaler.pkl": root / "features/scaler.pkl"}
+    for key, source in paths.items():
+        source.parent.mkdir(parents=True)
+        source.write_bytes(key.encode())
+    with AssetManager.from_config("v1") as manager:
+        with workflow_step("v1", "training", config):
+            scope = manager.switch("training")
+            scope.get_local_path("other").write_bytes(b"pipeline")
+            scope.upload("other")
+            before = manager._ownership().read()
+            options = {"files": paths} if mode == "files" else {"directory": root}
+            snap = manager.register_snapshot(**options, description="manual", tags={"source": "manual"},
+                                             metrics={"score": 0.95})
+            assert manager._ownership().read() == before
+        assert snap.sealed and snap.committed and manager.get(snap.asset_id) == snap
+        assert set(snap.members) == set(paths)
+        for source in paths.values():
+            source.write_bytes(b"changed")
+        result = manager.publish_model(asset_id=snap.asset_id, extra_files=["features/scaler.pkl"])
+        assert result.status == ("completed" if cloud else "skipped")
+        model, scaler = manager.release_files_path("model.pkl", "scaler.pkl")
+        assert model.read_bytes() == b"training/nested/model.pkl"
+        assert scaler.read_bytes() == b"features/scaler.pkl"
+
+
+def test_manual_snapshot_validation_and_cleanup(config, tmp_path, monkeypatch):
+    from aigear.management.asset_errors import InvalidArtifact
+    source = tmp_path / "model.pkl"
+    source.write_bytes(b"model")
+    with AssetManager.from_config("v1") as manager:
+        for options in (dict(files={}), dict(files={}, directory=tmp_path),
+                        dict(files={"training/../x": source}), dict(directory=tmp_path / "missing"),
+                        dict(files={"training/x": tmp_path}), dict(files={"training/x": tmp_path / "missing"})):
+            with pytest.raises((ValueError, InvalidArtifact, InvalidAssetPath)):
+                manager.register_snapshot(**options)
+        bucket = manager._bucket
+        upload = bucket.upload
+
+        def interrupt(path, target, **kwargs):
+            if target.endswith("/b"):
+                raise OSError("interrupted")
+            return upload(path, target, **kwargs)
+
+        monkeypatch.setattr(bucket, "upload", interrupt)
+        with pytest.raises(OSError, match="interrupted"):
+            manager.register_snapshot(files={"training/a": source, "training/b": source})
+        assert not manager.list()
+        assert not list(bucket.list_metadata("assets/v1/"))
+        assert source.read_bytes() == b"model"
+
+
+def test_manual_snapshot_lost_commit_response(config, tmp_path, monkeypatch):
+    source = tmp_path / "weights"
+    source.write_bytes(b"manual")
+    with AssetManager.from_config("v1") as manager:
+        bucket = manager._bucket
+        write = bucket.write_json
+
+        def lost_response(key, *args, **kwargs):
+            meta = write(key, *args, **kwargs)
+            if key.endswith("/manifest.json"):
+                raise OSError("lost response")
+            return meta
+
+        monkeypatch.setattr(bucket, "write_json", lost_response)
+        snapshot = manager.register_snapshot(files={"training/model.pkl": source}, description="manual")
+        assert manager.list() == [snapshot]
+        assert manager.release_files_path("model.pkl").read_bytes() == b"manual"
+
+
+@pytest.mark.parametrize("phase", ["upload", "sidecars", "ready", "committed"])
+def test_manual_process_exit_recovery(config, tmp_path, phase):
+    import subprocess
+    import sys
+
+    source = tmp_path / "model.pkl"
+    source.write_bytes(b"original")
+    script = """
+import os, sys
+from aigear import AssetManager
+manager = AssetManager("v1", bucket_name="train", bucket_on=False)
+bucket = manager._bucket
+phase = sys.argv[1]
+write, upload = bucket.write_json, bucket.upload
+
+def interrupt(key, value, **kwargs):
+    if phase == "sidecars" and value.get("ready"):
+        os._exit(42)
+    if phase == "ready" and key.endswith("/manifest.json"):
+        os._exit(42)
+    result = write(key, value, **kwargs)
+    if phase == "committed" and key.endswith("/manifest.json"):
+        os._exit(42)
+    return result
+
+def partial(*args, **kwargs):
+    result = upload(*args, **kwargs)
+    if phase == "upload":
+        os._exit(42)
+    return result
+
+bucket.write_json, bucket.upload = interrupt, partial
+manager.register_snapshot(files={"training/model.pkl": "model.pkl"}, description="manual")
+"""
+    result = subprocess.run([sys.executable, "-c", script, phase], cwd=tmp_path, timeout=40)
+    assert result.returncode == 42
+    with AssetManager.from_config("v1") as manager:
+        if phase in ("upload", "sidecars"):
+            assert not manager.list()
+            if phase == "upload":
+                manager.register_snapshot(files={"training/new": source})
+                assert len(manager.list()) == 1
+            else:
+                assert list(manager.recover_manual_snapshots().values()) == ["cleaned"]
+                assert not manager._bucket.list_metadata("runtime/registrations/")
+                assert not manager._bucket.list_metadata("runtime/references/")
+            assert not any(m.name.endswith("/model.pkl") for m in manager._bucket.list_metadata("assets/"))
+        else:
+            assert list(manager.recover_manual_snapshots().values()) == ["committed"]
+            assert manager.list()[0].description == "manual"
+            assert manager.release_files_path("model.pkl").read_bytes() == b"original"
+        assert manager.recover_manual_snapshots() == {}
+    assert source.read_bytes() == b"original"
+
+
+@pytest.mark.parametrize("cloud", [False, True])
+def test_manual_active_and_interrupted_cleanup(config, monkeypatch, tmp_path, cloud):
+    if cloud:
+        GCSService(monkeypatch)
+    config.gcp.bucket.on = cloud
+    source = tmp_path / "input"
+    source.write_bytes(b"data")
+    with AssetManager.from_config("v1") as manager:
+        bucket = manager._bucket
+        upload = bucket.upload
+        delete = bucket.delete
+
+        def crash(*args, **kwargs):
+            upload(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        def interrupted_delete(*args, **kwargs):
+            delete(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        with monkeypatch.context() as patch:
+            patch.setattr(bucket, "upload", crash)
+            with pytest.raises(KeyboardInterrupt):
+                manager.register_snapshot(files={"training/model": source})
+        assert list(manager.recover_manual_snapshots().values()) == ["active_or_unknown"]
+        assert list(manager.recover_manual_snapshots(confirm_stopped=lambda *_: True).values()) == ["active_or_unknown"]
+        monkeypatch.setattr("aigear.management.pipeline_runtime.process_stopped", lambda executor: True)
+        with monkeypatch.context() as patch:
+            patch.setattr(bucket, "delete", interrupted_delete)
+            with pytest.raises(KeyboardInterrupt):
+                manager.recover_manual_snapshots()
+        assert list(manager.recover_manual_snapshots().values()) == ["cleaned"]
+        assert manager.recover_manual_snapshots() == {}
+
+def test_manual_conflicting_object_is_preserved(config, monkeypatch, tmp_path):
+    source = tmp_path / "data"
+    source.write_bytes(b"input")
+    with AssetManager.from_config("v1") as manager:
+        bucket = manager._bucket
+        upload = bucket.upload
+
+        def crash(*args, **kwargs):
+            upload(*args, **kwargs)
+            raise KeyboardInterrupt
+
+        monkeypatch.setattr(bucket, "upload", crash)
+        with pytest.raises(KeyboardInterrupt):
+            manager.register_snapshot(files={"training/model": source})
+        member, = bucket.list_metadata("assets/v1/")
+        bucket.write_bytes(member.name, b"replacement", if_generation_match=member.generation)
+        monkeypatch.setattr("aigear.management.pipeline_runtime.process_stopped", lambda executor: None)
+        assert list(manager.recover_manual_snapshots().values()) == ["active_or_unknown"]
+        with pytest.raises(IntegrityError, match="ownership"):
+            manager.recover_manual_snapshots(confirm_stopped=lambda *_: True)
+        assert bucket.read_bytes(member.name) == b"replacement"
+        assert bucket.list_metadata("runtime/manual-imports/")
