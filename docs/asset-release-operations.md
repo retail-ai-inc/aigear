@@ -4,12 +4,37 @@ Stop old writers and finish existing operations using the original SDK.
 Use isolated prefixes for the new protocol. Upgrade the scheduler, function,
 worker image, maintenance commands and consumers together.
 
-## Register after training
+## Register training outputs
 
-Run training and registration as separate tasks of the same run. The
-training boundary defaults to `training`. Set `runtime.training_step` for
-a different name. All requested steps through that boundary must have
-committed. A fresh registration-only run cannot reuse another run's model.
+Call registration after the final training upload. The configured training
+step defaults to `training`. All preceding requested steps must have committed.
+Registration verifies the inputs and outputs and freezes the production
+revision. Further writes and new inputs are rejected. Publication inside
+training selects this run's sealed snapshot. Both operations take effect
+immediately, so a subsequent task failure does not undo them.
+
+```python
+training_management.upload(model_name)
+assets.register_snapshot()
+assets.publish_model(extra_files=["features/scaler_model.pkl"])
+```
+
+By default, `publish_model()` includes every registered file under `training/`.
+Use `extra_files` to add other files. If the training directory also contains
+logs or checkpoints, replace the publish call above with an exact list.
+
+```python
+assets.publish_model(files=["training/logistic_regression.pkl", "features/scaler_model.pkl"])
+```
+
+The nonempty `files` list replaces automatic selection. Paths are relative to
+the sealed snapshot and its recorded dependencies. Each must resolve to one
+file. Do not combine `files` and `extra_files`. Published names are flattened,
+so basenames must be unique. Omitted files from the previous release are
+removed from the active group. Preview with `dry_run=True` before replacing
+a release. Local mode skips publication and reads the full snapshot.
+
+A later task in the same run can also register committed training outputs.
 A completed run can also be registered from outside the workflow.
 
 ```python
@@ -26,6 +51,78 @@ IDs do not replace it. Latest means sealed and available. It says nothing
 about evaluation. Use `assets.lineage(asset_id=...)` to inspect production
 records. Registration copies only owned outputs and necessary Running inputs.
 A snapshot holds references to related historical producers.
+
+## Register a manually trained model
+
+Use one import option per call. Each import creates an independent sealed
+snapshot with a new asset ID and a `manual` producer. It leaves the running
+workspace untouched. Without either option, registration uses pipeline outputs.
+
+```python
+from aigear import AssetManager
+
+with AssetManager.from_config("logistic_regression") as assets:
+    snapshot = assets.register_snapshot(
+        files={
+            "training/logistic_regression.pkl": "./models/model.pkl",
+            "features/scaler_model.pkl": "./models/scaler.pkl",
+        },
+        description="Notebook training",
+        tags={"source": "manual"},
+    )
+    print(snapshot.asset_id)
+```
+
+Alternatively, place those two files under `./export/training/` and
+`./export/features/` using their intended snapshot filenames. Import the
+entire tree with `snapshot = assets.register_snapshot(directory="./export")`.
+The import includes every regular file recursively. Use a dedicated directory
+with category subdirectories and no links, root files or reserved manifest names.
+Keep sources stable during import. Use a mapping to omit unrelated files.
+
+To publish, explicitly select the returned ID. This prevents a concurrent
+training run from changing the selection.
+
+```python
+with AssetManager.from_config("logistic_regression") as assets:
+    assets.publish_model(asset_id=snapshot.asset_id,
+                         files=["training/logistic_regression.pkl", "features/scaler_model.pkl"])
+```
+
+Local readers select the latest sealed snapshot. GCS serving changes only
+after publication. A failed upload is never exposed through a partial manifest.
+### Recover interrupted manual imports
+
+Before uploading, the SDK saves a per-import journal under
+`runtime/manual-imports/<version>/`. The next manual registration checks
+these journals automatically, then creates a new snapshot for the new call.
+To recover without starting another import, run the following from the same
+workspace with the same bucket configuration.
+
+```python
+with AssetManager.from_config("logistic_regression") as assets:
+    print(assets.recover_manual_snapshots())
+```
+
+The result maps each journal's asset ID to its outcome. An empty mapping
+means there are no pending journals. No source files are required for recovery.
+
+- `cleaned` means incomplete uploads and sidecars owned by the import were
+  removed using generation checks. Run registration again to import the model.
+- `committed` means the snapshot was already committed or the SDK verified
+  and committed the saved manifest. Use the returned ID to publish explicitly.
+- `retired` leaves an existing Trash snapshot intact.
+- `active_or_unknown` leaves the journal and files untouched. The SDK checks
+  host, boot time, PID and process creation time. For an unknown executor,
+  pass `confirm_stopped=verify_worker_exit` only when that callback can
+  independently verify termination for the given (asset_id, executor).
+  A known live process cannot be overridden.
+
+Conflicting ownership or changed versions stop recovery. Investigate the
+conflict before retrying. The journal is removed last, so cleanup can be
+retried after another interruption. Recovery never publishes automatically.
+Imports interrupted before this journal was introduced lack ownership
+evidence and require separate inspection.
 
 ## Evaluate and release
 
@@ -59,13 +156,20 @@ When an owner remains in the journal, the SDK requires an explicit
 
 ```python
 with AssetManager.from_config("v2") as assets:
-    with assets.read_release_files() as group:
-        candidate = decode_pair(group.files["scaler_model.pkl"], group.files["logistic_regression.pkl"])
-    service.models = candidate
+    scaler_path, model_path = assets.release_files_path("scaler_model.pkl", "logistic_regression.pkl")
+    service.models = decode_pair(scaler_path, model_path)
 ```
 
+One name returns a Path. Multiple names return paths in argument order.
+Without names the method returns a read-only mapping by basename. The first
+read pins the group for that prefix until the manager closes. Create a new
+manager to reload a newer release.
+
 Decode only trusted artifacts. On error retain the previous pair and keep a
-new service unready. Use a single `read_session()` for local Running files.
+new service unready. Local mode skips GCS publication and
+loads the latest sealed snapshot, including all registered files by basename.
+Duplicate names are rejected. GCS loads only the published group. In either
+mode, finish reading before leaving the context.
 
 ## Retention and recovery
 

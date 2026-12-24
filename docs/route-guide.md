@@ -400,7 +400,7 @@ Commands that load configuration use `AIGEAR_ENV_PATH` when set, otherwise `env.
 
 Workflow commands acquire managed execution ownership. Newly created or updated scheduler jobs carry the training bucket identity, enabling the same protocol across Cloud Function and VM steps; update existing jobs to adopt it. The protocol reserves `running/{pipeline_version}/manifest.json` with conditional writes, keeps ownership while waiting for the next VM, and rejects replayed runs and obsolete step attempts. A process must claim its attempt before it can install a writable context; copying run identifiers into environment variables does not create one.
 
-Internal integrations must commit a step before dispatching its successor, and persist `finalizing` before invoking an idempotent checkpoint-sealing callback. A failed seal or terminal write retains ownership for retry. Recovery requires confirmation that the original execution has stopped, reconciliation of pending writes, and a fresh attempt token; elapsed time does not grant takeover. Snapshot registration is explicit; runs without a call to `Assets.register()` do not create snapshots.
+Internal integrations must commit a step before dispatching its successor, and persist `finalizing` before invoking an idempotent checkpoint-sealing callback. A failed seal or terminal write retains ownership for retry. Recovery requires confirmation that the original execution has stopped, reconciliation of pending writes, and a fresh attempt token; elapsed time does not grant takeover. Snapshot registration is explicit; runs without a call to `Assets.register_snapshot()` do not create snapshots.
 
 Each local `aigear-task workflow` command creates a distinct run. A later command can reuse valid feature files produced by an earlier run; their production identity remains unchanged. Rewriting an upstream step marks dependent results stale before the first object is changed. Unrelated results remain valid. Cloud scheduler steps share one run across VM handoffs.
 
@@ -414,14 +414,14 @@ Use the public facade for snapshots:
 from aigear import Assets
 
 assets = Assets("v1")  # Binds configuration; no bucket IO or run is created.
-checkpoint = assets.register()
+checkpoint = assets.register_snapshot()
 checkpoints = assets.list()
 checkpoint = assets.get(checkpoint.run_id)
 ```
 
-Run all configured workflow steps under one local run with `aigear-task workflow --version <version>`. A command with `--step` executes a single step. It qualifies for registration only if that step is the entire configured workflow.
+Run all configured workflow steps under one local run with `aigear-task workflow --version <version>`. A command with `--step` executes a single step.
 
-Call `register()` after the pipeline reaches a successful terminal state and commits every configured workflow step. The call verifies the committed files and their lineage, then creates a sealed snapshot. Running, partial, failed and restored-only workspaces cannot be registered. Identical retries return the same snapshot. Registering leaves the running files in place.
+Call `register_snapshot()` after the final training upload or after training commits. All requested predecessors must have committed. Registration verifies the files and their lineage, freezes training inputs and outputs, and creates a sealed snapshot. Identical retries return the same snapshot. Registering leaves the running files in place.
 
 At step startup, the worker invalidates its previous outputs and affected downstream records, then conditionally deletes its own previous managed objects before it executes user code. It commits new outputs only after the step succeeds.
 
@@ -439,14 +439,18 @@ Restoring to running requires an idle workspace, including the interval between 
 
 Restored objects do not inherit trash Custom-Time. Both targets use destination-commit-before-source-cleanup, and an interrupted restore retains its fixed source, target and progress for retry. Existing snapshot queries remain read-only.
 
-Publish explicitly after training has committed:
+Publish a sealed snapshot explicitly. Local mode skips delivery.
 
 ```python
-published = assets.publish(path="models/current", extra_files=["feature/scaler.pkl"])
-restored = assets.rollback(path="models/current")
+from aigear import AssetManager
+
+with AssetManager.from_config("v1") as assets:
+    published = assets.publish_model(asset_id=checkpoint.asset_id, extra_files=["features/scaler_model.pkl"])
 ```
 
-The default release path is the pipeline version. Publication places all valid `training/` files and explicitly selected extra files at the root of the release path, using each file's basename. For example, `training/model.pkl` and `feature/scaler.pkl` become `models/current/model.pkl` and `models/current/scaler.pkl`. Existing releases and backups retain the paths recorded in their manifests, so consumers may encounter the previous layout after a rollback. Extra entries must be distinct committed files; directories, URLs, wildcards, unknown files and mapped-name collisions are rejected before writes. With explicit local binding, supply `release_bucket_name` as well as the training bucket name.
+Use `assets.rollback_release()` to restore the previous release when needed.
+
+The default release path is the pipeline version. With `files=[...]`, only the listed snapshot paths are published. By default, publication places all valid `training/` files and explicitly selected extra files at the root of the release path, using each file's basename. For example, `training/model.pkl` and `features/scaler_model.pkl` become `v1/model.pkl` and `v1/scaler_model.pkl`. Existing releases and backups retain the paths recorded in their manifests, so consumers may encounter the previous layout after a rollback. Extra entries must be distinct committed files; directories, URLs, wildcards, unknown files and mapped-name collisions are rejected before writes.
 
 Publication holds workspace and release-manifest ownership in that order. It first copies and verifies the entire previous release, including extra files, into the single `backup/{release_path}` group. Only a committed complete backup can be rolled back. The candidate replaces the live files and removes obsolete managed members before committing the release manifest. Repeating an identical file set, content and provenance does not rotate the backup. Changes to extra files count as a new release. Publication does not register an assets checkpoint.
 

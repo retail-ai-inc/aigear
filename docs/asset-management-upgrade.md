@@ -82,12 +82,12 @@ independently. The scoped API no longer exposes a public bucket client.
 | List | Committed backups | Snapshots, optionally trash |
 | Restore, retire, publish, rollback | skipped, local_mode | Version-fenced operations |
 
-Registration requires committed training and its requested prefix. No local backup is created
+Register after the final training upload or after training commits. No local backup is created
 automatically. Re-registering identical content reuses the backup. Keep
 checkpoint, metrics and report files outside training. The default release
 contains every valid training member, with explicit extras flattened by name.
-Only deploy when the result status is completed. Use register_to_release_gcs and rollback_release for sealed assets.
-Use `read_release_files` from `aigear.management.release` as a context manager
+Only deploy when the result status is completed. Use `assets.register_snapshot()` to seal the run, `assets.publish_model()` to publish it and `assets.rollback_release()` to restore the previous release.
+Use `assets.release_files_path()` inside the AssetManager context
 for a verified group of local paths. Load the entire group before switching
 the serving reference. The legacy bytes reader remains available.
 
@@ -108,11 +108,11 @@ predictions before switching the training and service images together.
 | feature/scaler_model.pkl | features/scaler_model.pkl | scaler_model.pkl via extra_files |
 | training/logistic_regression.pkl | training/logistic_regression.pkl | logistic_regression.pkl |
 
-Use `assets.register_to_release_gcs(extra_files=["features/scaler_model.pkl"])`.
+Use `assets.publish_model(extra_files=["features/scaler_model.pkl"])` to include all training files. To publish only named files, use `assets.publish_model(files=["training/logistic_regression.pkl", "features/scaler_model.pkl"])` instead.
 For rollback use `assets.rollback_release()` or point the service to the previous
 validated deployment. Keep the upgraded readers for mixed-category manifests.
 
-For version 2 release groups, upgrade every consumer to `read_release_files`
+For version 2 release groups, upgrade every consumer to `assets.release_files_path()`
 or `read_release` before the first new publish. Finish any version 1 pending
 operation with its original parameters. Stop legacy writers on that target.
 The new publisher uses a bucket-wide prefix registry and an independent
@@ -124,3 +124,7 @@ Keep previous volumes and bucket prefixes separate. Old snapshots have no
 reference records. Start a fresh workspace and retrain before enabling
 registration or retention. An offline import cannot establish historical
 reference ownership.
+
+For models trained outside a pipeline, [import local files or a directory](asset-release-operations.md#register-a-manually-trained-model) with `register_snapshot(files=...)` or `register_snapshot(directory=...)`. Pass the returned asset ID to `publish_model()`.
+
+Manual imports now require list, read, write and delete access to the training bucket journal under `runtime/manual-imports/<version>/`. See [manual recovery](asset-release-operations.md#recover-interrupted-manual-imports) for retry and cleanup behavior.
