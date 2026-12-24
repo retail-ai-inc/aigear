@@ -27,7 +27,10 @@ def policy_version(value):
         or kind != "snapshot"
     ):
         raise ValueError("Unsupported release policy")
-    category_segment(primary)
+    if primary is not None:
+        category_segment(primary)
+    elif not isinstance(extras, list) or not extras or not all(isinstance(item, str) for item in extras):
+        raise ValueError("Explicit release requires snapshot file paths")
     if not isinstance(extras, list) or any(artifact_path(item["path"] if isinstance(item, dict) else item) != (item["path"] if isinstance(item, dict) else item) for item in extras):
         raise ValueError("Invalid policy extras")
     return value

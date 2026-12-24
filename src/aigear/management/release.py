@@ -15,13 +15,33 @@ from .asset_errors import IntegrityError, InvalidArtifact, OperationIncomplete
 from .asset_operations import verify_object
 from .asset_paths import artifact_path, manifest_key, release_path, release_prefix, resolve_under
 from .release_plan import Delivery
+from .manifest import SnapshotManifest
 
 
 @dataclass(frozen=True)
 class ReleaseBundle:
-    manifest: Delivery
+    manifest: Delivery | SnapshotManifest
     manifest_generation: str
     files: Mapping[str, bytes | Path]
+
+
+@contextmanager
+def local_release_files(manager):
+    from .lineage import select
+    meta, snapshot, _ = select(manager, manager.pipeline_version, None)
+    prefix = meta.name.rsplit("/", 1)[0]
+    files = {}
+    with TemporaryDirectory(prefix="aigear-release-") as root:
+        for member in snapshot.committed_files():
+            name = Path(member.path).name
+            if name in files:
+                raise InvalidArtifact("Ambiguous snapshot filename: " + name)
+            target = resolve_under(Path(root), name)
+            manager._bucket.download(f"{prefix}/{member.path}", target, generation=member.generation)
+            if file_digest(target) != (member.size, member.crc32c):
+                raise IntegrityError("Snapshot member checksum differs", phase="read")
+            files[name] = target
+        yield ReleaseBundle(snapshot, meta.generation, MappingProxyType(files))
 
 
 @contextmanager

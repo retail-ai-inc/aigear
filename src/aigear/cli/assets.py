@@ -83,7 +83,7 @@ def dispatch(args):
             return assets.purge_trash(older_than_days=args.older_than_days, dry_run=not args.execute)
         if args.command == "resume":
             return assets.resume_release(args.operation_id)
-        return assets.register_to_release_gcs(
+        return assets.publish_model(
             path=args.path,
             asset_id=args.asset_id,
             extra_files=args.extra_file,

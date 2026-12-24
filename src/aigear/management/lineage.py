@@ -15,8 +15,12 @@ from .manifest import ObjectVersion, SnapshotInput, ReferenceIntent
 from .registration import Registration
 
 
+def reference_key(version, run):
+    return f"runtime/references/{identifier(version)}/{identifier(run)}.json"
+
+
 def reference(bucket, version, run, *, add=None, remove=None, transition=None, create=False):
-    key = f"runtime/references/{identifier(version)}/{identifier(run)}.json"
+    key = reference_key(version, run)
     for _ in range(8):
         try:
             meta = bucket.get_metadata(key)

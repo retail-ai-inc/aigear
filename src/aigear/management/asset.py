@@ -72,6 +72,8 @@ class _FileIO:
         if context:
             manifest, generation = context.current()
             if source not in manifest.pending_step.inputs:
+                if manifest.pending_step.prepared_at:
+                    raise ExecutionConflict("Training inputs are frozen after registration")
                 manifest.pending_step.inputs.append(source)
                 context.ownership._write(manifest, generation, "input")
 
@@ -258,34 +260,85 @@ class AssetManager(Assets, Generic[T]):
         """Keep a verified group alive only for the duration of the consumer load."""
         from .asset_paths import release_prefix
         from .release import read_release_files
-        if not self.bucket_on:
-            raise InvalidArtifact("Release reads require GCS")
         prefix = release_prefix(self.pipeline_version, path)
+        if not self.bucket_on:
+            from .release import local_release_files
+            if prefix != self.pipeline_version:
+                raise InvalidArtifact("Local snapshots have no custom release path")
+            with local_release_files(self) as group:
+                yield group
+            return
         with read_release_files(self._release_bucket, prefix, max_attempts=max_attempts) as group:
             if group.manifest.pipeline_version != self.pipeline_version:
                 raise IntegrityError("Unexpected release pipeline")
             yield group
 
-    def register_to_release_gcs(self, *, asset_id=None, extra_files=None, path=None,
-                                dry_run=False, expected_plan_id=None):
+    def release_files_path(self, *names: str | Path, path=None, max_attempts=3):
+        """Return one Path, an ordered tuple, or the full mapping until close().
+
+        Each release prefix is pinned on first read for this manager.
+        """
+        from .asset_paths import relative_path, release_prefix
+
+        if type(max_attempts) is not int or max_attempts <= 0:
+            raise ValueError("max_attempts must be a positive integer")
+        keys = []
+        for name in names:
+            value = name.as_posix() if isinstance(name, Path) else name
+            if relative_path(value) != value:
+                raise InvalidAssetPath("Expected a file name")
+            keys.append(value.rsplit("/", 1)[-1])
+        prefix = release_prefix(self.pipeline_version, path)
+        with self.selection.lock:
+            if prefix not in self._release_files:
+                group = self.selection.resources.enter_context(
+                    self.read_release_files(path=path, max_attempts=max_attempts)
+                )
+                self._release_files[prefix] = group.files
+            files = self._release_files[prefix]
+        if not keys:
+            return files
+        try:
+            paths = tuple(files[key] for key in keys)
+        except KeyError as exc:
+            raise MissingArtifact(f"File missing from release: {exc.args[0]}") from exc
+        return paths[0] if len(paths) == 1 else paths
+
+    def publish_model(self, *, asset_id=None, files=None, extra_files=None, path=None,
+                        dry_run=False, expected_plan_id=None):
+        """Publish all training outputs plus extras, or only the snapshot paths in files."""
         from .lineage import select
         from .release import publication_extras
         from .asset_paths import release_prefix
         if release_prefix(self.pipeline_version, path).split("/")[0] != self.pipeline_version:
             raise ValueError("Release target must belong to the manager version")
-        extras = publication_extras(extra_files)
+        primary = "training"
+        if files is not None:
+            if extra_files is not None:
+                raise ValueError("Specify either files or extra_files")
+            if not isinstance(files, (list, tuple)) or not files or not all(isinstance(f, str) for f in files):
+                raise ValueError("files must be a nonempty list of snapshot paths")
+            primary = None
+            extras = publication_extras(files)
+        else:
+            extras = publication_extras(extra_files)
         if self.bucket_on:
             context = active_context(required=False)
-            if context and not dry_run:
-                pending = context.current()[0].pending_step
-                if pending.writes_started:
+            if context:
+                current, _ = context.current()
+                pending = current.pending_step
+                if context.step == current.execution.training_step:
+                    if not pending.prepared_at or asset_id not in (None, context.run_id):
+                        raise InvalidArtifact("Register this training run before release")
+                    asset_id = context.run_id
+                elif pending.writes_started and not dry_run:
                     raise InvalidArtifact("Finish output tasks before release")
-                if pending.delivery_operation:
+                if pending.delivery_operation and not dry_run:
                     return self._operation(pending.delivery_operation, resume=True,
-                        selection=(release_prefix(self.pipeline_version, path), asset_id, extras, expected_plan_id))
+                        selection=(release_prefix(self.pipeline_version, path), asset_id, primary, extras, expected_plan_id))
             _, root, _ = select(self, self.pipeline_version, asset_id, preview=dry_run)
             asset_id = root.run_id
-        return self._deliver(path, "snapshot", None, asset_id, "training", extras, dry_run, expected_plan_id)
+        return self._deliver(path, "snapshot", None, asset_id, primary, extras, dry_run, expected_plan_id)
 
     def rollback_release(self, *, path=None, dry_run=False, expected_plan_id=None):
         return self._deliver(path, "rollback", None, None, None, [], dry_run, expected_plan_id)
@@ -330,6 +383,7 @@ class AssetManager(Assets, Generic[T]):
             raise InvalidAssetTypeError("Expected a nonempty enum without aliases")
         from .lineage import Selection
         self.selection = Selection()
+        self._release_files = {}
         self._reader = local()
         self._enum = asset_type_enum
         self._work = None
@@ -402,6 +456,7 @@ class AssetManager(Assets, Generic[T]):
         return info.model_copy(update={"generation": meta.generation})
 
     def close(self):
+        self._release_files.clear()
         self.selection.close()
         if self._work:
             self._work.cleanup()

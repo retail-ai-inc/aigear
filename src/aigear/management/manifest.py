@@ -176,6 +176,7 @@ class PendingWrite(Contract):
 
 
 class PendingStep(Contract):
+    prepared_at: Optional[UTCTime] = None
     production_revision: Optional[Identifier] = None
     reference_intents: List[ReferenceIntent] = Field(default_factory=list)
     delivery_operation: Optional[Identifier] = None

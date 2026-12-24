@@ -388,10 +388,10 @@ class Publisher(ReleaseManager):
                 ),
             )
         if selection is not None:
-            target, root_id, extras, expected = selection
+            target, root_id, primary, extras, expected = selection
             if (p.target != target or p.source_type != "snapshot"
                     or (root_id is not None and root_id != p.root.asset_id)
-                    or json.loads(p.policy)[3] != extras or (expected is not None and expected != p.plan_id)):
+                    or json.loads(p.policy)[2:] != [primary, extras] or (expected is not None and expected != p.plan_id)):
                 raise SnapshotConflict("Attempt already linked to another delivery")
         if not r.linked:
             workspace, _ = self.assets._ownership().read()

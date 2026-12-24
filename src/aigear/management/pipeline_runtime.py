@@ -32,15 +32,20 @@ def process_identity():
                            pid=os.getpid(), created=psutil.Process().create_time())
 
 
-def stopped(executor):
+def process_stopped(executor):
+    """Return None when this host cannot establish the executor state."""
     if executor.host != socket.gethostname() or abs(executor.boot - psutil.boot_time()) > 1:
-        return False
+        return None
     try:
         return psutil.Process(executor.pid).create_time() != executor.created
     except psutil.NoSuchProcess:
         return True
     except psutil.Error:
-        return False
+        return None
+
+
+def stopped(executor):
+    return process_stopped(executor) is True
 
 
 def summary(manifest):
@@ -174,8 +179,10 @@ def diagnose(manifest, generation, config=None):
     actions = []
     evidence = []
     phase = data["status"]
-    registration = (operation and operation.kind == "register" and pending and not pending.writes_started
-                    and run and manifest.runtime and operation.source.manifest.last_run_id == run.run_id)
+    registration = (operation and operation.kind == "register" and pending and run and manifest.runtime
+                    and (not pending.writes_started or (pending.prepared_at and not pending.writes
+                                                       and pending.step_name == run.training_step))
+                    and operation.source.manifest.last_run_id == run.run_id)
     if operation:
         data["pending_operation_id"] = operation.operation_id
     if pending and pending.delivery_operation:
@@ -218,7 +225,7 @@ def diagnose(manifest, generation, config=None):
         if not blockers:
             actions.append("recover")
             replay_safe = (isinstance(plan.executor, ProcessIdentity) and run.current_step in plan.replayable_steps
-                           and run.current_step != "model_service")
+                           and run.current_step != "model_service" and not (pending and pending.prepared_at))
             if not registration and not (pending and pending.delivery_operation) and not run.terminal_status and (not pending or replay_safe) and run.committed_steps != plan.requested_steps:
                 if isinstance(plan.executor, ProcessIdentity) or (plan.queue and run.current_step in run.committed_steps):
                     actions.append("resume")

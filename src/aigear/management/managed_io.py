@@ -29,13 +29,15 @@ def record_input(name, *, uri=None, version=None):
     manifest, generation = context.current()
     source = ExternalInput(name=sanitize(name), uri=sanitize(uri), version=sanitize(version))
     if source not in manifest.pending_step.inputs:
+        if manifest.pending_step.prepared_at:
+            raise ExecutionConflict("Training inputs are frozen after registration")
         manifest.pending_step.inputs.append(source)
         context.ownership._write(manifest, generation, "input")
 
 
 def prepare_write(context, path):
     manifest, generation = context.current()
-    if manifest.pending_operation or manifest.pending_step.delivery_operation:
+    if manifest.pending_operation or manifest.pending_step.delivery_operation or manifest.pending_step.prepared_at:
         raise ExecutionConflict("A workspace operation is pending", phase="write")
     others = [o.path for name, step in manifest.steps.items() if name != context.step for o in step.outputs]
     validate_file_set([*others, path])
@@ -126,7 +128,7 @@ def cleanup_previous_outputs(context):
         _delete(context.ownership.bucket, f"{prefix}/{output.path}", output.generation)
 
 
-def commit_step(context):
+def _prepare_step(context):
     manifest, generation = context.current()
     if manifest.pending_operation is not None:
         raise OperationIncomplete("A workspace operation must finish before step commit", phase="commit")
@@ -142,7 +144,7 @@ def commit_step(context):
         if getattr(bucket, "managed", False):
             bucket._verify_file(key, output)
     from .manifest import SnapshotInput
-    from .lineage import protect, validate_edge
+    from .lineage import validate_edge
     for source in pending.inputs:
         if isinstance(source, SnapshotInput):
             validate_edge(bucket, source)
@@ -154,8 +156,11 @@ def commit_step(context):
     previous = manifest.steps.get(context.step)
     if not pending.outputs and (context.step == manifest.execution.training_step or (previous and previous.outputs)):
         raise InvalidArtifact("An artifact step cannot commit zero outputs", phase="commit")
+    if pending.prepared_at:
+        return
     invalidate_downstream(manifest, context.step)
     if pending.outputs:
+        pending.prepared_at = datetime.now(timezone.utc)
         pending.production_revision = uuid4().hex
     # Persist invalidity and verified versions before deleting historical files.
     context.ownership._write(manifest, generation, "commit-preparing")
@@ -164,13 +169,38 @@ def commit_step(context):
         for output in previous.outputs:
             if output.path not in retained:
                 _delete(context.ownership.bucket, f"{workspace_prefix(manifest.pipeline_version)}/{output.path}", output.generation)
+
+
+def _production(pending):
+    return StepRecord(status="succeeded", producer_run_id=pending.run_id,
+                      producer_step_revision=pending.production_revision, completed_at=pending.prepared_at,
+                      inputs=pending.inputs, outputs=pending.outputs)
+
+
+def training_source(context):
+    """Freeze verified outputs without acknowledging the worker before publication."""
+    _prepare_step(context)
+    original, generation = context.current()
+    source = original.model_copy(deep=True)
+    source.steps[context.step] = _production(source.pending_step)
+    source.pending_step = None
+    source.execution.status = "waiting"
+    source.execution.worker_token = None
+    source.execution.output_steps.append(context.step)
+    source.execution.committed_steps.append(context.step)
+    return original, generation, source
+
+
+def commit_step(context):
+    from .lineage import protect
+    _prepare_step(context)
+    bucket = context.ownership.bucket
+
     def update(current):
         if current.pending_step.writes:
             raise OperationIncomplete("Unfinished writes prevent commit", phase="commit")
         if current.pending_step.outputs:
-            current.steps[context.step] = StepRecord(status="succeeded", producer_run_id=context.run_id,
-                producer_step_revision=current.pending_step.production_revision, completed_at=datetime.now(timezone.utc),
-                inputs=current.pending_step.inputs, outputs=current.pending_step.outputs)
+            current.steps[context.step] = _production(current.pending_step)
             protect(bucket, [current.steps[context.step]])
     return context.commit(update)
 

@@ -43,9 +43,11 @@ class Sources:
                 for output in record.outputs:
                     key = (owner.pipeline_version, owner.run_id, output.path)
                     candidates[key] = (name, record, output, directory, generation, primary_allowed)
-            chosen = [key for key, value in candidates.items() if value[-1] and key[2].startswith(primary + "/")]
-            if not chosen:
-                raise InvalidArtifact("Missing primary model")
+            chosen = []
+            if primary is not None:
+                chosen = [key for key, value in candidates.items() if value[-1] and key[2].startswith(primary + "/")]
+                if not chosen:
+                    raise InvalidArtifact("Missing primary model")
             for extra in extras:
                 matches = [key for key in candidates if (key == (extra["version"], extra["asset_id"], extra["path"])
                            if isinstance(extra, dict) else key[2] == extra)]

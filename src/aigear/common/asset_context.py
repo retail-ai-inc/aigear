@@ -263,7 +263,9 @@ class RunOwnership:
             raise ExecutionConflict("Attempt cannot be reopened", phase="recovery")
         if execution.status not in {"running", "waiting"} or not confirm_stopped(execution):
             raise ExecutionConflict("Original execution is not confirmed stopped", phase="recovery")
-        if manifest.pending_step and manifest.pending_step.writes_started:
+        if (manifest.pending_step and manifest.pending_step.writes_started
+                and not (operation and manifest.pending_step.prepared_at and not manifest.pending_step.writes
+                         and step == execution.training_step)):
             raise OperationIncomplete("Pending writes require reconciliation", phase="recovery")
         if operation:
             from aigear.management.assets import Assets
@@ -277,6 +279,9 @@ class RunOwnership:
         from aigear.management.lineage import queue_cleanup, drain
         if manifest.pending_step:
             queue_cleanup(manifest, failed=True)
+            if manifest.pending_step.prepared_at:
+                from aigear.management.managed_io import cleanup_failed_step
+                cleanup_failed_step(self.bucket, manifest)
         manifest.pending_step = None
         execution.status = "waiting"
         # Rotate capability so all delayed messages from the stopped worker fail.

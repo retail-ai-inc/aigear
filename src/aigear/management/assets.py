@@ -627,12 +627,21 @@ class Assets:
                     queue.append(edge.step_name)
         return {name: step for name, step in manifest.steps.items() if name in needed}
 
-    def register(self, *, description=None, metrics=None, tags=None):
+    def recover_manual_snapshots(self, *, confirm_stopped=None):
+        """Reconcile interrupted imports. The optional callback receives (asset_id, executor)."""
+        from .manual_snapshot import recover_manual
+        return recover_manual(self, confirm_stopped=confirm_stopped)
+
+    def register_snapshot(self, *, files=None, directory=None, description=None, metrics=None, tags=None):
+        """Seal pipeline outputs, or import a logical-path mapping or category directory."""
         from .registration import validate
         data = None
         if description is not None or metrics is not None or tags is not None:
             data = validate("" if description is None else description,
                             {} if metrics is None else metrics, {} if tags is None else tags)
+        if files is not None or directory is not None:
+            from .manual_snapshot import register_manual
+            return register_manual(self, files, directory, data)
         if self.bucket_on:
             return self._with_terminal_recovery(lambda: self._register(data))
         try:
@@ -663,17 +672,20 @@ class Assets:
         execution = manifest.execution
         if execution is None or manifest.last_run_id != execution.run_id:
             raise SnapshotNotFound('No completed run to register', phase='register')
+        original = manifest
         if context is not None:
-            if (execution.status != "running" or not manifest.pending_step or manifest.pending_step.writes_started
-                    or context.step == execution.training_step):
-                raise ExecutionConflict("Use a Register Task after training commit, before any writes", phase="register")
+            if context.step == execution.training_step:
+                from .managed_io import training_source
+                original, generation, manifest = training_source(context)
+                execution = manifest.execution
+            elif execution.status != "running" or not manifest.pending_step or manifest.pending_step.writes_started:
+                raise ExecutionConflict("Register before writing non-training outputs", phase="register")
         elif execution.status in {'running', 'waiting', 'finalizing'}:
             raise ExecutionConflict('Registration requires a completed run', phase='register')
         if not self._is_complete_run(manifest):
             raise InvalidArtifact('Registration requires a complete successful prefix with committed training', phase='register')
         run_id = execution.run_id
         selected = self._registration_steps(manifest)
-        original = manifest
         manifest = manifest.model_copy(update={"steps": selected})
         prefix = snapshot_prefix('assets', self.pipeline_version, run_id, manifest.execution.run_started_at)
         key = manifest_key(prefix)
