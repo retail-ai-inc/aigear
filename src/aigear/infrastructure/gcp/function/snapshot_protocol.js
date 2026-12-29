@@ -133,7 +133,7 @@ export async function completeRegistration(store, operation) {
       step.inputs.some(input => input.kind === "snapshot"))) {
     throw new OperationIncomplete("Resume metadata and reference protection with Python: " + operation.operation_id);
   }
-  const steps = source.runtime?.requested_steps ?? execution?.requested_steps ?? [];
+  const steps = source.runtime.requested_steps;
   const boundary = steps.indexOf(execution?.training_step);
   if (!execution || source.last_run_id !== execution.run_id || source.pending_step?.writes_started
       || boundary < 0 || !execution.output_steps?.includes(execution.training_step)
