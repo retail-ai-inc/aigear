@@ -214,6 +214,9 @@ def test_attempt_links_delivery_before_execution(project, monkeypatch):
         first = assets.publish_model()
         assert assets.publish_model().operation_id == first.operation_id
     assert not assets._release_bucket.list_metadata("backup/")
+    state = assets._ownership().read()[0]
+    key = f"runtime/v1/runs/{state.execution.run_id}/summary.json"
+    assert assets._bucket.read_json(key)["delivery_operations"] == {"release": first.operation_id}
 
 
 def test_unlinked_delivery_cannot_resume(project, monkeypatch):
@@ -263,3 +266,31 @@ def test_publish_model_explicit_files_exclude_other_training_outputs(project):
         assets.publish_model(files=[])
     assets.rollback_release()
     assert len(manifest(assets).files) == 3
+
+
+def test_interrupted_delivery_retains_summary_identity_after_independent_resume(project, monkeypatch):
+    config, _, _, assets = project
+    produce(project, b"only")
+    bucket = assets._bucket
+    copy = bucket.copy_blob
+    copies = []
+    def lose(*args, **kwargs):
+        result = copy(*args, **kwargs)
+        copies.append(result)
+        raise OSError("response lost")
+    monkeypatch.setattr(bucket, "copy_blob", lose)
+    with pytest.raises(OperationIncomplete) as error:
+        with workflow_step("v1", "release", config):
+            assets.publish_model()
+    op = error.value.operation_id
+    state = assets._ownership().read()[0]
+    key = f"runtime/v1/runs/{state.execution.run_id}/summary.json"
+    before = bucket.get_metadata(key)
+    assert state.execution.status == "failed" and op
+    assert bucket.read_json(key)["delivery_operations"] == {"release": op}
+    for _ in range(2):
+        assert assets.resume_release(op).operation_id == op
+    assert bucket.get_metadata(key).generation == before.generation
+    assert len(copies) == 1
+    assert assets._release_bucket.read_bytes("v1/model.pkl") == b"model-only"
+    assert manifest(assets).committed

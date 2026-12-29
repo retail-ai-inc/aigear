@@ -4,6 +4,7 @@ from types import SimpleNamespace
 import pytest
 
 from aigear import Assets
+from tests.runtime_plan import acquire_run
 from aigear.common.asset_context import RunOwnership
 from aigear.common.asset_runtime import workflow_step
 from aigear.management.asset import AssetManagement
@@ -67,7 +68,7 @@ def test_cloud_run_registers_after_training_commit(project, monkeypatch):
     model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
     ownership = RunOwnership(feature.bucket_client, 'v1')
     steps = ["preprocessing", "save_features", "training", "save_model"]
-    run = ownership.acquire('cloud-run', datetime.now(timezone.utc), requested_steps=steps)
+    run = acquire_run(ownership, 'cloud-run', datetime.now(timezone.utc), steps=steps)
     for name in steps:
         e = ownership.prepare_step(run.run_id, run.owner_token, name)
         for key, value in dict(AIGEAR_OWNER_TOKEN=e.owner_token, AIGEAR_STEP_ATTEMPT_TOKEN=e.step_attempt_token,
@@ -135,7 +136,7 @@ def test_external_call_cannot_impersonate_waiting_run(project):
     config, manager, assets = project
     produce(config, manager)
     ownership = RunOwnership(manager.bucket_client, 'v1')
-    ownership.acquire('another', datetime.now(timezone.utc))
+    acquire_run(ownership, 'another', datetime.now(timezone.utc))
     with pytest.raises(ExecutionConflict):
         assets.register_snapshot()
 
@@ -358,15 +359,21 @@ def test_active_registration_stopped_recovery(project, monkeypatch, fault, inlin
     workspace, _ = owner.read()
     run = workspace.execution
     assert workspace.pending_step and workspace.pending_operation and not assets.list()
-    args = run.run_id, run.owner_token, run.current_step, run.step_attempt_token
-    with pytest.raises(ExecutionConflict):
-        owner.recover_stopped(*args, confirm_stopped=lambda _: False)
-    recovered = owner.recover_stopped(*args, confirm_stopped=lambda _: True)
+    # V2 replacement for recover_stopped: verify stop, rotate ownership, reject stale worker.
+    from aigear.management.pipeline_runtime import PipelineRuntime
+    runtime = PipelineRuntime("v1", config)
+    with pytest.raises(OperationIncomplete):
+        runtime.recover(run.run_id)
+    monkeypatch.setattr("aigear.management.pipeline_runtime.stopped", lambda _: True)
+    preview = runtime.recover(run.run_id)
+    assert "resume" not in preview["allowed_actions"]
+    assert runtime.recover(run.run_id, plan_id=preview["plan_id"])["status"] == "failed"
+    recovered = owner.read()[0].execution
     assert recovered.terminal_status == "failed"
+    assert recovered.owner_token != run.owner_token
     with pytest.raises(ExecutionConflict):
-        owner.recover_stopped(*args, confirm_stopped=lambda _: True)
-    owner.finalize(run.run_id, run.owner_token, run.current_step, recovered.step_attempt_token,
-                   succeeded=False, seal=assets._seal_run)
+        owner.finalize(run.run_id, run.owner_token, run.current_step, run.step_attempt_token,
+                       succeeded=False, seal=assets._seal_run)
     assert assets.get(run.run_id).description == "test"
     if inline:
         assert owner.read()[0].steps["training"].status == "failed"
@@ -398,3 +405,21 @@ def test_requested_subset_custom_boundary_and_failed_later_task(tmp_path, monkey
         assert manager.list()[0].included_steps == ["fit"]
         with pytest.raises(InvalidArtifact):
             run_local_pipeline("v1", config, ["register"], execute, training_step="fit", fingerprint=fingerprint)
+
+
+def test_registration_does_not_commit_failed_training_or_publish(project):
+    config, feature, assets = project
+    with pytest.raises(RuntimeError, match="post-registration"):
+        with workflow_step("v1", "training", config):
+            feature.get_local_path("x").write_bytes(b"trained")
+            feature.upload("x")
+            snapshot = assets.register_snapshot()
+            assert snapshot.sealed
+            assert not assets._ownership().read()[0].execution.committed_steps
+            raise RuntimeError("post-registration")
+    manifest, _ = assets._ownership().read()
+    assert manifest.execution.status == "failed"
+    assert manifest.execution.committed_steps == [] and not manifest.execution.delivery_operations
+    assert assets.get(snapshot.run_id).sealed and len(assets.list()) == 1
+    member = assets._snapshots()[0][0].name.rsplit("/", 1)[0] + "/feature/x"
+    assert assets._bucket.read_bytes(member) == b"trained"

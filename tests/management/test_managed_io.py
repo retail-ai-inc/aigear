@@ -6,6 +6,7 @@ from uuid import uuid4
 import pytest
 from unittest.mock import Mock
 
+from tests.runtime_plan import acquire_run
 from aigear.common.schema.bucket_schema import StorageError
 from aigear.common.asset_context import RunOwnership, active_context
 from aigear.common.asset_runtime import workflow_step
@@ -202,7 +203,7 @@ def test_local_commands_use_distinct_run_ids_and_management_commits(project):
 def test_cloud_reserved_attempt_commits_and_replay_skips_body(project, monkeypatch):
     config, m = project
     ownership = RunOwnership(m['feature'].bucket_client, 'v1')
-    e = ownership.acquire('cloud-run', datetime.now(timezone.utc))
+    e = acquire_run(ownership, 'cloud-run', datetime.now(timezone.utc))
     e = ownership.prepare_step(e.run_id, e.owner_token, 'features')
     for name, value in dict(AIGEAR_RUN_ID=e.run_id, AIGEAR_OWNER_TOKEN=e.owner_token,
                             AIGEAR_STEP_ATTEMPT_TOKEN=e.step_attempt_token, AIGEAR_PIPELINE_VERSION='v1',
@@ -313,7 +314,7 @@ def test_reader_reservations_are_shared_and_recover_only_confirmed_reader(projec
             assert ownership.read()[0].reader_tokens == [first, other]
         assert ownership.read()[0].reader_tokens == [first]
         with pytest.raises(ExecutionConflict, match='active readers'):
-            ownership.acquire('writer', datetime.now(timezone.utc))
+            acquire_run(ownership, 'writer', datetime.now(timezone.utc))
 
     abandoned = uuid4().hex
     ownership._update_reader(abandoned, acquire=True)
@@ -325,7 +326,7 @@ def test_same_run_reads_committed_upstream_while_external_read_is_blocked(projec
     config, managers = project
     feature, model = managers['feature'], managers['training']
     ownership = RunOwnership(feature.bucket_client, 'v1')
-    run = ownership.acquire('cloud-shared-read', datetime.now(timezone.utc))
+    run = acquire_run(ownership, 'cloud-shared-read', datetime.now(timezone.utc))
     from aigear.management.managed_io import commit_step
 
     first = ownership.prepare_step(run.run_id, run.owner_token, 'features')
@@ -351,7 +352,7 @@ def test_reader_cannot_enter_when_writer_wins_manifest_cas(project, monkeypatch)
     def write_with_race(key, value, **kwargs):
         nonlocal winner
         if value.get('reader_tokens') and winner is None:
-            winner = ownership.acquire('writer', datetime.now(timezone.utc))
+            winner = acquire_run(ownership, 'writer', datetime.now(timezone.utc))
         return write_json(key, value, **kwargs)
 
     monkeypatch.setattr(feature.bucket_client, 'write_json', write_with_race)

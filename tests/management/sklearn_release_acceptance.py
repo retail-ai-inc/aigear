@@ -4,6 +4,7 @@ from pathlib import Path
 import json
 import sys
 from aigear import AssetLocation, AssetManager, AssetType
+from tests.runtime_plan import acquire_run
 from aigear.common.config import AigearConfig
 from aigear.common.asset_runtime import run_local_pipeline
 from src.pipelines.logistic_regression.fetch_data.data_from_sklearn import fetch_data
@@ -163,7 +164,7 @@ def run(action):
         owner = RunOwnership(bucket, V)
         run_id = os.environ["ACCEPTANCE_RUN"]
         if action == "fetch_data":
-            owner.acquire(run_id, datetime.now(timezone.utc), expected_steps=list(STEPS), requested_steps=list(STEPS))
+            acquire_run(owner, run_id, datetime.now(timezone.utc), steps=list(STEPS))
         current = owner.read()[0].execution
         if current.run_id != run_id or action not in STEPS:
             raise ValueError("Unexpected acceptance run")

@@ -150,6 +150,7 @@ def test_run_workflow_emits_pipeline_step_failed_with_error_fields(
             "error_message": "step blew up",
             "error_type": "RuntimeError",
             "failure_layer": "pipeline",
+            "failure_stage": "pipeline_step",
             "duration_ms": 500,
         },
     )
@@ -187,3 +188,27 @@ def test_workflow_import_failure_returns_false_and_clears_context(load_error):
         loader.return_value.load_module.side_effect = load_error
         assert task_running.run_workflow("v1", "training") is False
         context.clear.assert_called_once()
+
+
+@pytest.mark.parametrize("outcome", ["skip", "rejected", "unknown", "success"])
+def test_claim_and_commit_log_boundaries(outcome):
+    from contextlib import contextmanager
+    from aigear.cli import task_running as cli
+    @contextmanager
+    def claim(*args, **kwargs):
+        if outcome == "rejected":
+            raise ValueError("stale")
+        yield outcome != "skip"
+        if outcome == "unknown":
+            raise OSError("commit")
+    with patch.object(cli, "workflow_step", claim), patch.object(cli, "AigearConfig"), patch.object(
+        cli, "PipelinesConfig") as cfg, patch.object(cli, "RunLogContext"), patch.object(
+        cli, "Logging"), patch.object(cli, "LoadModule") as loader, patch.object(
+        cli, "emit_lifecycle_log", side_effect=OSError("logging")) as log:
+        cfg.get_version_config.return_value = {"a": {"pipeline_step": "demo.test"}}
+        assert cli.run_workflow("v1", "a") == (outcome in {"skip", "success"})
+        assert loader.return_value.load_module.return_value.call_count == int(outcome in {"unknown", "success"})
+        events = [call.args[0] for call in log.call_args_list]
+        assert events == {"skip": [], "rejected": [],
+                          "unknown": ["pipeline_step_started", "pipeline_step_unconfirmed"],
+                          "success": ["pipeline_step_started", "pipeline_step_finished"]}[outcome]

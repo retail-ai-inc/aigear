@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from aigear import Assets
+from tests.runtime_plan import acquire_run
 from aigear.common.asset_context import RunOwnership
 from aigear.common.asset_runtime import workflow_step
 from aigear.management.asset import AssetManagement
@@ -64,6 +65,8 @@ def test_restore_running_is_whole_workspace_preserves_lineage_and_watermark(proj
     assets._bucket.write_bytes('running/v1/training/untracked', b'untracked')
     result = assets.restore(original.run_id, target='running')
     after, _ = ownership.read()
+    assert after.schema_version == 2 and after.runtime is None
+    assert assets._bucket.read_json(f"runtime/v1/runs/{before.latest_run_id}/summary.json")["status"] == "succeeded"
     assert after.last_run_id is None and after.last_run_started_at is None and after.execution is None
     assert (after.latest_run_id, after.latest_run_started_at) == (before.latest_run_id, before.latest_run_started_at)
     assert after.revision > before.revision and after.restored_from.run_id == original.run_id
@@ -74,7 +77,7 @@ def test_restore_running_is_whole_workspace_preserves_lineage_and_watermark(proj
     assert not assets._bucket.list_metadata('running/v1/training/extra')
     assert assets.restore(original.run_id, target='running') == result
     with pytest.raises(ExecutionConflict):
-        ownership.acquire(before.latest_run_id, before.latest_run_started_at)
+        acquire_run(ownership, before.latest_run_id, before.latest_run_started_at)
     with workflow_step('v1', 'training', config):
         feature.download('x')
         model.get_local_path('model').write_bytes(b'after-restore'); model.upload('model')
@@ -86,7 +89,7 @@ def test_restore_running_is_whole_workspace_preserves_lineage_and_watermark(proj
 def test_restore_rejects_waiting_or_active_run(project, target):
     config, feature, model, assets, original, newer = project
     ownership = RunOwnership(feature.bucket_client, 'v1')
-    ownership.acquire('waiting', datetime.now(timezone.utc))
+    acquire_run(ownership, 'waiting', datetime.now(timezone.utc))
     with pytest.raises(ExecutionConflict):
         assets.restore(original.run_id, target=target)
 

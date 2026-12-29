@@ -130,6 +130,15 @@ def test_legacy_contracts_and_offline_import(config, tmp_path, monkeypatch):
     classes = dict(workspace=WorkspaceManifest, release=ReleaseManifest, snapshot=SnapshotManifest)
     old = LocalGCSMock(None, tmp_path / "asset/buckets/train")
     for key, sample in samples.items():
+        if sample["manifest_type"] == "workspace":
+            from aigear.management.asset_errors import IntegrityError
+            with pytest.raises(IntegrityError):
+                WorkspaceManifest.from_json(json.dumps(sample))
+            if key == "pending":
+                continue
+            # Exercise the separate offline storage transaction with a fresh idle V2 fixture.
+            sample = WorkspaceManifest(pipeline_version="v1", revision=0, updated_at=sample["updated_at"],
+                                       steps=sample["steps"]).model_dump(mode="json")
         parsed = classes[sample["manifest_type"]].from_json(json.dumps(sample))
         assert json.loads(parsed.model_dump_json(exclude_unset=True)) == sample
         if key == "pending" or sample["manifest_type"] == "release":
@@ -338,7 +347,11 @@ else:
     Path.unlink = interrupted
     client.delete(name, if_generation_match=client.get_metadata(name).generation)
 """
-    result = subprocess.run([sys.executable, "-c", script, operation], cwd=tmp_path, timeout=40)
+    import os
+    from pathlib import Path
+    env = dict(os.environ, PYTHONPATH=str(Path(__file__).resolve().parents[2] / "src")
+               + os.pathsep + os.environ.get("PYTHONPATH", ""))
+    result = subprocess.run([sys.executable, "-c", script, operation], cwd=tmp_path, timeout=40, env=env)
     assert result.returncode == 42
     if operation == "install":
         assert manager.register_snapshot().committed
@@ -564,7 +577,12 @@ def test_inline_training_release(config, monkeypatch, cloud):
             manager.publish_model(extra_files=["features/scaler"])
         assert manager.register_snapshot() == snapshot
     with AssetManager.from_config("v1") as reader:
-        from aigear.management.asset_errors import MissingArtifact
+        from aigear.management.asset_errors import IntegrityError, MissingArtifact
+        if cloud:
+            monkeypatch.setenv("AIGEAR_RELEASE_ID", "different-release")
+            with pytest.raises(IntegrityError, match="differs from deployment"):
+                reader.release_files_path("model")
+            monkeypatch.delenv("AIGEAR_RELEASE_ID")
         scaler, model = reader.release_files_path("features/scaler", "model")
         assert (scaler.read_bytes(), model.read_bytes()) == (b"scaler", b"model")
         assert reader.release_files_path("model", "scaler") == (model, scaler)
@@ -774,3 +792,115 @@ def test_manual_conflicting_object_is_preserved(config, monkeypatch, tmp_path):
             manager.recover_manual_snapshots(confirm_stopped=lambda *_: True)
         assert bucket.read_bytes(member.name) == b"replacement"
         assert bucket.list_metadata("runtime/manual-imports/")
+
+
+@pytest.mark.parametrize("interrupted", [False, True])
+def test_single_training_replay_preserves_default_across_new_snapshot(config, monkeypatch, interrupted):
+    from aigear import AssetLocation, PipelineRuntime
+    from aigear.management.pipeline_runtime import acquire_local
+    from aigear.management.lineage import reference
+    GCSService(monkeypatch)
+    config.gcp.bucket.on = True
+    with AssetManager.from_config("v1") as first, AssetManager.from_config("v2") as second:
+        def publish_source(data):
+            with workflow_step("v1", "training", config):
+                scope = first.switch("features")
+                scope.get_local_path("x").write_bytes(data)
+                scope.upload("x")
+            return first.register_snapshot().asset_id
+        old = publish_source(b"original")
+        owner = second._ownership()
+        versions = dict(code_revision="a" * 40, input_version="data-1", config_digest="b" * 64)
+        run = acquire_local(owner, ["training"], ["fetch", "training"], "single", "fixed",
+                            versions=versions, replayable_steps=["training"])
+        e = owner.prepare_step(run.run_id, run.owner_token, "training")
+        def read():
+            return second.switch("features").download("x", source=AssetLocation.ASSETS, version="v1").read_bytes()
+        with owner.claim(run.run_id, run.owner_token, "training", e.step_attempt_token):
+            if interrupted:
+                with monkeypatch.context() as patch:
+                    def unavailable(*args, **kwargs):
+                        raise OSError("download interrupted")
+                    patch.setattr(second._bucket, "download", unavailable)
+                    with pytest.raises(OSError):
+                        read()
+                assert not owner.read()[0].pending_step.inputs
+            else:
+                assert read() == b"original"
+            assert owner.read()[0].execution.retry_defaults == {"v1": old}
+        newer = publish_source(b"replacement")
+        assert newer != old
+        monkeypatch.setattr("aigear.management.pipeline_runtime.stopped", lambda _: True)
+        calls = []
+        def execute(step):
+            calls.append(step)
+            assert reference(second._bucket, "v1", old)["holders"]
+            assert read() == b"original"
+            model = second.switch("training")
+            model.get_local_path("model").write_bytes(b"result")
+            model.upload("model")
+            assert second.register_snapshot().sealed
+        runtime = PipelineRuntime("v2", config)
+        token = runtime.resume(run.run_id, fingerprint="fixed", execute=execute)["plan_id"]
+        runtime.resume(run.run_id, fingerprint="fixed", execute=execute, plan_id=token)
+        assert calls == ["training"]
+        assert runtime.status()["committed_steps"] == ["training"]
+        assert second._snapshots()[0][1].steps["training"].inputs[0].asset_id == old
+        holders = reference(second._bucket, "v1", old)["holders"]
+        assert holders and all(not h.startswith("attempt/") for h in holders)
+        assert not first.retire(1, dry_run=True).planned
+
+
+@pytest.mark.parametrize("lost", [False, True])
+def test_reference_interruption_node_preserves_python_registration(config, monkeypatch, lost):
+    import json
+    import subprocess
+    from pathlib import Path
+    from aigear import AssetLocation, PipelineRuntime
+    from aigear.management import lineage
+    from aigear.management.asset_errors import OperationIncomplete
+    GCSService(monkeypatch)
+    config.gcp.bucket.on = True
+    with AssetManager.from_config("v1") as source, AssetManager.from_config("v2") as target:
+        with workflow_step("v1", "training", config):
+            features = source.switch("features")
+            features.get_local_path("x").write_bytes(b"original")
+            features.upload("x")
+        old = source.register_snapshot().asset_id
+        protect = lineage.protect
+        def interrupt(bucket, steps, holder, **kwargs):
+            if lost:
+                protect(bucket, steps, holder, **kwargs)
+            raise OSError("protect")
+        with pytest.raises(OperationIncomplete):
+            with workflow_step("v2", "training", config):
+                assert target.switch("features").download("x", source=AssetLocation.ASSETS, version="v1").read_bytes() == b"original"
+                model = target.switch("training")
+                model.get_local_path("model").write_bytes(b"result")
+                model.upload("model")
+                with monkeypatch.context() as patch:
+                    patch.setattr(lineage, "protect", interrupt)
+                    target.register_snapshot()
+        owner = target._ownership()
+        before, generation = owner.read()
+        run = before.execution.run_id
+        operation = before.pending_operation
+        assert operation.source.manifest.steps["training"].inputs[0].asset_id == old
+        bridge = Path(__file__).resolve().parents[1] / "infrastructure/gcp/snapshot_protocol_bridge.mjs"
+        request = dict(manifest=before.model_dump(mode="json"), objects={}, requiresPython=True)
+        result = json.loads(subprocess.run(["node", str(bridge)], input=json.dumps(request).encode(),
+                                           capture_output=True, check=True, timeout=20).stdout)
+        assert result["interrupted"] and result["copies"] == 0 and result["generation"] == "1"
+        assert result["manifest"] == request["manifest"]
+        assert owner.read() == (before, generation)
+        assert not target.list()
+        monkeypatch.setattr("aigear.management.pipeline_runtime.stopped", lambda _: True)
+        runtime = PipelineRuntime("v2", config)
+        preview = runtime.recover(run)
+        assert preview["pending_operation_id"] == operation.operation_id
+        assert runtime.recover(run, plan_id=preview["plan_id"])["status"] == "failed"
+        assert not owner.read()[0].pending_operation
+        assert target.get(run).sealed
+        assert len(target.list()) == 1
+        assert f"snapshot/v2/{run}" in lineage.reference(target._bucket, "v1", old)["holders"]
+        assert not owner.read()[0].execution.committed_steps

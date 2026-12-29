@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from aigear import Assets
+from tests.runtime_plan import acquire_run
 from aigear.common import asset_runtime
 from aigear.common.asset_context import RunOwnership
 from aigear.management import asset
@@ -25,7 +26,7 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     config = SimpleNamespace(gcp=SimpleNamespace(bucket=SimpleNamespace(train_bucket=SimpleNamespace(bucket_name='train'))))
     ownership = RunOwnership(source, 'v1')
     from datetime import datetime, timezone
-    initial = ownership.acquire('cloud-checkpoint', datetime.now(timezone.utc), requested_steps=['preprocessing','training'])
+    initial = acquire_run(ownership, 'cloud-checkpoint', datetime.now(timezone.utc), steps=['preprocessing','training'])
     source.write_bytes('v1/training/legacy.bin', b'legacy-layout')
 
     def save(manager, name, version):
@@ -75,7 +76,7 @@ def test_complete_cloud_run_retire_restore_publish_rollback_and_consumer(stores,
     assets.restore(initial.run_id, target='running')
     restored = ownership.read()[0]
     assert restored.last_run_id is None and restored.latest_run_started_at == before.latest_run_started_at
-    with pytest.raises(ExecutionConflict): ownership.acquire(initial.run_id, initial.run_started_at)
+    with pytest.raises(ExecutionConflict): acquire_run(ownership, initial.run_id, initial.run_started_at)
     assert json.loads(feature.download('scaler.json').read_bytes())['version'] == 1
     assert json.loads(model.download('model.json').read_bytes())['version'] == 1
     first_release = assets.publish_model(asset_id=initial.run_id, extra_files=['feature/scaler.json'])
