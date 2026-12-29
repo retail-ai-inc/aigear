@@ -26,6 +26,7 @@ Configuration is loaded once per process. Set `AIGEAR_ENV_PATH` before starting 
 | :--- | :--- | :--- | :--- |
 | `on` | `boolean` | Enable GCS bucket creation | `true` |
 | `train_bucket.bucket_name` | `string` | Bucket used by pipeline jobs | `test-sklearn-pipeline` |
+| `train_bucket.keep_latest` | `integer or null` | Recent training snapshots to keep per version. Omission or null disables automatic retirement | `5` |
 | `train_bucket.trash_retention_days` | `integer` | Training trash retention period; defaults to 30 | `30` |
 | `release_bucket.bucket_name` | `string` | Bucket used for model releases | `test-sklearn-pipeline-service` |
 
@@ -229,6 +230,7 @@ The values above are examples. If omitted, runtime defaults are `process_count=2
                 "on": true,
                 "train_bucket": {
                     "bucket_name": "test-sklearn-pipeline",
+                    "keep_latest": 5,
                     "trash_retention_days": 30
                 },
                 "release_bucket": {
@@ -427,7 +429,25 @@ At step startup, the worker invalidates its previous outputs and affected downst
 
 `list()` and `get(run_id)` return `SnapshotInfo` and do not repair operations. `list(include_trash=True)` also includes retired snapshots when available. Query results expose only committed members and report pending operation status; their integrity status is unverified until object validation is performed by an operation. Unknown run IDs raise `SnapshotNotFound`. For local storage without configuration, bind explicitly with `Assets("v1", bucket_name="train", bucket_on=False)`.
 
-Retire older checkpoints explicitly with `assets.retire(keep_latest=3, dry_run=True)` to inspect a `RetirementResult`, then call with `dry_run=False` to execute. `keep_latest` must be a positive integer. Selection uses registration time descending, then run ID ascending; active runs remain protected and can make the retained count exceed the requested limit. Running files, trash and preparing snapshots do not consume retention slots. Dry-run performs no mutations and reports pending operations or workspace ownership that block execution.
+### Keeping recent training snapshots
+
+Existing projects can omit `train_bucket.keep_latest` or set it to `null` to leave automatic retirement disabled. The new project template suggests 5. Use a positive integer. A successful training run with a committed, sealed snapshot moves older snapshots of the same pipeline version into trash. A first registration after success also applies the policy. Failed runs, unregistered outputs, local mock storage and legacy bucket settings skip automatic retirement. The release bucket is unchanged.
+
+```python
+# During a workflow step
+assets.set_keep_latest(10)  # Applies across subsequent steps in this run
+preview = assets.retire(dry_run=True)
+assets.set_keep_latest(None)  # Restore the configured count
+
+# Explicit maintenance, independent of the automatic policy
+preview = assets.retire(keep_latest=3, dry_run=True)
+```
+
+An explicit count overrides the run setting for one call. Outside a workflow, `set_keep_latest` applies to that handle only. An omitted count uses the override or configuration and returns a skipped result if neither exists. Passing `None` directly to `retire` remains invalid. A manual call with `dry_run=False` acts immediately.
+
+Selection uses descending seal time, falling back to registration time, then descending run ID. Active, unsealed and referenced snapshots stay protected and can increase the retained total. A preview reports pending operations and workspace conflicts without modifying storage.
+
+For managed GCE workflows, update the Cloud Function and all worker images together before enabling this field. The final VM probes the workspace after publishing the terminal callback. When enabled, the final image needs the updated SDK, matching training bucket configuration and storage permissions. The helper checks the attempt and waits up to 30 polling intervals of two seconds for success. A timeout or a maintenance error leaves the training result intact. Check `asset_auto_retire_failed` or `asset_retention_probe_failed` and preview `assets.retire(dry_run=True)` before retrying.
 
 Retirement copies and verifies the complete destination before deleting fixed source generations, removing the source manifest last. A retry first reconciles a pending migration and then recalculates retention. Both sides of an interrupted move represent one logical snapshot; queries do not repair it. `OperationIncomplete` carries the operation ID, phase, cause and partial `RetirementResult`, including earlier groups that already completed.
 
@@ -482,11 +502,7 @@ class Models:
 
 A read or decoder failure leaves the previous `current` group intact; a new instance remains unready while `current` is `None`. Capture `group = models.current` once per request so model and scaler are taken from the same group even during reload. The helper also accepts `LocalGCSMock` for local consumers and tests.
 
-Infrastructure create checks the training bucket lifecycle rule whether the bucket is new or already exists; update synchronizes it and status reports its state. The managed rule is `Delete` with exactly `matchesPrefix=["trash/"]` and `daysSinceCustomTime=trash_retention_days`. An existing rule with that exact shape is replaced in place; unrelated rules are preserved. Duplicate managed rules or other Delete rules whose prefixes can cover `trash/` cause an error. Rules do not use original file creation age.
-
-Lifecycle writes use the metageneration read from the bucket, so a concurrent metadata change is reported rather than overwritten. Separate release buckets receive no deletion rule. When training and release names refer to one physical bucket, creation, update, deletion and status query it once and retain the training rule. Legacy retention `None` skips lifecycle reads/creation and retains the prior bucket-update behavior. Constructing `Assets`, registering, retiring, publishing and restoring do not configure lifecycle rules.
-
-The Python lifecycle client uses Application Default Credentials. The infrastructure operator needs `storage.buckets.get` and `storage.buckets.update`; existing bucket [`roles/storage.admin`](https://docs.cloud.google.com/storage/docs/access-control/iam-roles) bindings already include the required permissions, so no additional role is added. See [Cloud Storage Object Lifecycle Management](https://docs.cloud.google.com/storage/docs/lifecycle) for Custom-Time eligibility and asynchronous rule execution. These rules are applied only when infrastructure commands are explicitly invoked.
+The trash period is a minimum age for explicit purge. Preview `assets.purge_trash(older_than_days=30, dry_run=True)` and review the candidates before executing with `dry_run=False`. Automatic retirement never purges objects. Infrastructure checks for conflicting lifecycle rules. A legacy managed Delete rule requires review and removal before retirement or purge. Legacy settings with trash disabled skip these checks.
 
 Existing projects can migrate configuration to nested `train_bucket` and `release_bucket` fields, set a positive `trash_retention_days`, and regenerate their environment schema with `aigear-env-schema --generate --force`. Update scheduler jobs and the Cloud Function together before starting managed cloud workflows. Infrastructure lifecycle synchronization is a separate explicit `aigear-infra --update` action. Back up existing configuration and bucket data before migration.
 
