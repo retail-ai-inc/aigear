@@ -2,7 +2,7 @@
 
 # Cloud-Native ML Deployment & Automation Framework
 
-[**Installation**](#installation) · [**Quick Start**](#quick-start) · [**Tutorial**](docs/tutorial.md) · [**CLI Reference**](docs/cli-reference.md) · [**Configuration Guide**](docs/route-guide.md) · [**Cost Estimation**](docs/cost-estimation.md)
+[**Installation**](#installation) · [**Quick Start**](#quick-start) · [**Documentation**](docs/README.md) · [**Tutorial**](docs/tutorial.md) · [**Architecture**](docs/architecture.md) · [**CLI Reference**](docs/cli-reference.md) · [**Configuration Guide**](docs/configuration.md)
 
 </div>
 
@@ -16,7 +16,7 @@ Aigear is a Python package that closes the gap between model development and pro
 
 ### Prerequisites
 
-Aigear provisions GCP resources and manages Kubernetes deployments. The following CLI tools must be installed and authenticated before use:
+For the [local tutorial](docs/tutorial.md), use Python 3.12, uv and Docker Compose with BuildKit. The cloud quick start below also requires the following tools.
 
 - **[gcloud CLI](https://cloud.google.com/sdk/docs/install)** — required for all GCP operations (infrastructure, Cloud Scheduler, Artifact Registry, etc.)
   ```bash
@@ -37,20 +37,9 @@ pip install -U aigear
 ### 1. Initialize a project
 
 Install [uv](https://docs.astral.sh/uv/) on your PATH (the images use 0.13.6).
-Without `--dev`, initialization runs `uv lock --project uv_env` whenever
-the lock is missing. A stable CLI pins its own version. With a local or
-prerelease CLI, uv resolves a published Aigear release and records it in
-`uv_env/uv.lock`. For release 0.2.1 the generated training command specifies
-each step explicitly. If locking fails, the CLI exits with status 1 and
-preserves the files for a retry.
-
-Only `--dev` skips automatic locking. It takes no path. New development
-projects include an unpinned `"aigear"` dependency and commented examples
-under `[tool.uv.sources]`. Existing manifests and locks are preserved.
-
-In developer mode, choose local source, a wheel or a compatible PyPI release in
-`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
-the project root. See [the three source options](docs/dependency-management.md#choose-an-aigear-source).
+A stable CLI pins its own package version in a new project and generates
+`uv_env/uv.lock` for both images. See [package compatibility](docs/dependency-management.md#choose-an-aigear-source)
+for older releases and development builds.
 
 ```bash
 aigear-init --name my_ml_service --pipeline_versions v1,v2
@@ -96,7 +85,7 @@ my_ml_service/
 
 ### 2. Configure `env.json`
 
-Copy `env.sample.json` to `env.json` and fill in your GCP project, bucket, service accounts, etc. See the [configuration guide](docs/route-guide.md).
+Copy `env.sample.json` to `env.json` and fill in your GCP project, bucket names and service account. See the [configuration guide](docs/configuration.md).
 
 ### 3. Create infrastructure
 
@@ -134,7 +123,7 @@ uv lock --project uv_env --check
 ```
 
 Commit the TOML changes and lock together. See [Dependency management](docs/dependency-management.md)
-for serving packages, custom environments and local wheels.
+for serving packages, custom environments and upgrades.
 
 ### 6. Build Docker images
 
@@ -185,16 +174,16 @@ The factory uses the runtime's project and training bucket. Set
 `aigear.gcp.bucket.on` in `env.json` to `false` for local storage or `true`
 for GCS. Both modes require `train_bucket.bucket_name`. Mount the entire
 `asset/` directory across containers, including its hidden SQLite metadata.
-See the [asset upgrade guide](docs/asset-management-upgrade.md) for explicit
-backups, historical `feature/` data and release compatibility.
+See [asset management](docs/asset-management.md) for snapshots, historical
+inputs and migration from earlier versions.
 
 ### Publish a verified release
 
 Preview a sealed run with `aigear-assets register-to-release-gcs --version v1 --asset-id RUN_ID --dry-run --json`.
 Review the source generations, removed files and backup impact before passing the
 same selection and `--expected-plan-id` to the publishing job. Local mode returns
-`skipped`. See the [release runbook](docs/asset-release-operations.md) for the
-reader upgrade order, versioned handoff, recovery and rollback.
+`skipped`. See [model release](docs/asset-management.md#model-release) for
+file selection, loading and rollback.
 
 ---
 
@@ -214,6 +203,10 @@ reader upgrade order, versioned handoff, recovery and rollback.
 ---
 
 ## Architecture
+
+Follow a run from local training to a scheduled GKE deployment in the
+[architecture guide](docs/architecture.md). It explains how Aigear tracks
+step completion, publishes a model and verifies which release a Pod loads.
 
 ![Aigear Architecture](docs/images/architecture.png)
 
@@ -280,9 +273,21 @@ See the full [CLI Reference](docs/cli-reference.md) for all commands and argumen
 
 ## Contributing & Contact
 
-Contributions, issues, and PRs are welcome. Share internal use-cases to help evolve common conventions. For questions or feature requests, open an issue in the repository or contact the maintainers.
+For bug reports, include the Aigear version, reproduction steps and
+sanitized error messages. Remove credentials and private project data.
 
-Run the unit tests with `python -m pytest tests/ -v`.
+To run the [CI suite](.github/workflows/test.yml) from a checkout, use
+Python 3.12, Node.js 24 and Bash.
+
+```sh
+python -m pip install -e ".[common,dev]"
+python -m pytest tests/ -v
+```
+
+The default suite uses simulated GCS transport. The [live GCS test](tests/db/test_live_gcs_assets.py)
+creates and deletes objects. Set `AIGEAR_TEST_GCS_BUCKET` only for an authorized
+test bucket with application credentials. The [Docker integration test](tests/test_workspace_docker.py)
+requires Docker, uv and `AIGEAR_TEST_WHEEL` pointing to a locally built package.
 
 Tests use an isolated session directory under `.pytest_cache/tmp/`, cleaned up after the run, so they do not depend on access to a shared system temporary directory. An explicit `--basetemp` overrides this default. Tracebacks are concise by default; use `--tb=long` for full details.
 

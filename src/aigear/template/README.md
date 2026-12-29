@@ -9,38 +9,12 @@ The root project in `uv_env/` holds shared dependencies. The `pl/` and
 `ms/` members add training and serving dependencies. Keep each member's
 `aigear-common` dependency. Commit the three TOML files and the lock together.
 
-Without `--dev`, initialization runs `uv lock --project uv_env` whenever
-the lock is missing. A stable CLI pins its own version. With a local or
-prerelease CLI, uv resolves a published Aigear release and records it in
-`uv_env/uv.lock`. If locking fails, the CLI exits with status 1 and preserves
-the files for a retry.
+A stable `aigear-init` pins the installed `aigear` version and generates
+`uv_env/uv.lock` for a new project. Both images use the same lock. After
+editing the manifests manually, run `uv lock --project uv_env`.
 
-Only `--dev` skips automatic locking. It takes no path. New development
-projects include an unpinned `"aigear"` dependency and commented examples
-under `[tool.uv.sources]`. Existing manifests and locks are preserved.
-
-In developer mode, choose local source, a wheel or a compatible PyPI release in
-`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
-the project root.
-
-Choose one setup before adding business packages.
-
-With `--dev`, the root TOML already contains `[tool.uv.sources]`. Uncomment
-only one example for a local source or leave both commented for PyPI.
-
-1. **Local source**. Use `"aigear"` in dependencies. Under `[tool.uv.sources]`,
-   set `aigear = { path = "../../../aigear" }`. Adjust the path relative to
-   `uv_env/` to point at the checkout containing `pyproject.toml`. Docker
-   cannot see an external checkout by default. Use a wheel for the supplied images.
-2. **Build a wheel**. Run `uv build --wheel` in the Aigear checkout. Place the
-   file in `wheels/` here. Under `[tool.uv.sources]`, set
-   `aigear = { path = "../wheels/actual-filename.whl" }` using the real filename.
-   Use `"aigear"` or a matching pin. Insert `COPY wheels/ /wheels/` before
-   sync in both Dockerfiles and provide the same wheel to remote builds.
-3. **PyPI**. Remove the local Aigear source and any wheel copy steps. Pin a
-   published version supporting the generated workflow command.
-
-Run `uv lock --project uv_env` and then `uv lock --project uv_env --check`.
+If you initialized with `--dev` to test an unpublished build, configure
+the source before locking. See the [dependency guide](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/dependency-management.md#choose-an-aigear-source).
 
 Choose only the packages you need. For example:
 
@@ -114,41 +88,20 @@ in `grpc_deployment_local.yaml` before running the Compose build. Use
 `AIGEAR_PL_IMAGE` to override the training tag. The local manifest uses
 `imagePullPolicy: Never`, so the matching image must be available locally.
 
-With the current SDK, `model_service.grpc.port` serves predictions on 50051.
-Kubernetes probes use `health_port` 50052 inside the Pod. Compose publishes
-only the prediction port. Set `round_robin` to `true` to generate a headless
-`-rr` Service for compatible clients. Regenerate the YAML after changes.
-Multiprocessing is off by default. The single server uses four threads.
-Set `multi_processing.thread_count` to 1 if predictions require serial access.
+The sample uses port 50051 for predictions and gRPC Health. It disables
+multiprocessing and sets `multi_processing.thread_count` to 1. To isolate
+health probes, set `model_service.grpc.health_port` to a separate port
+such as 50052. Compose publishes only the prediction port. Set `round_robin`
+to `true` to generate a headless `-rr` Service for compatible clients.
+Regenerate the YAML after changes.
 
 ## Runtime V2 and assets
 
-Each pipeline uses `runtime.training_step` to identify the training boundary.
-Automatic recovery defaults to off. Ordinary workflows need no input resolver.
-For a versioned external data source, adapt these fields in the pipeline,
-keeping the other step settings intact.
-
-```json
-{
-  "runtime": {
-    "training_step": "training",
-    "auto_recover": false,
-    "input_version": "dataset-v1",
-    "input_resolver": "src.pipelines.v1.fetch_data.load.resolve_input"
-  },
-  "fetch_data": {
-    "external_inputs": ["dataset"]
-  }
-}
-```
-
-Replace `v1` with your pipeline name. Implement `resolve_input(version)` to
-return a mapping from each declared input name to its immutable version.
-Verify the version when reading data and call
-`Assets.record_input("dataset", version=actual)`. For reproducible cloud
-runs, set `runtime.images` to a map of step names to full image references
-with SHA-256 digests. Set a step's `runtime_replay` to `managed_pure` only
-when it can be replayed safely using managed I/O.
+Ordinary workflows can omit `runtime`. The training step defaults to
+`training` and automatic recovery is disabled by default.
+Within a workflow step, `download()` automatically records which managed
+files the step read. For external datasets that must stay fixed across
+restarts, see [advanced external input tracking](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/asset-management.md#advanced-external-input-tracking).
 
 When using managed assets, call `assets.register_snapshot()` after the last
 training upload. Include any required preprocessing files when publishing.
@@ -170,5 +123,5 @@ returns `skipped` and leaves training files untouched.
 
 [Dependency guide](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/dependency-management.md)
 | [Tutorial](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/tutorial.md)
-| [Release runbook](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/asset-release-operations.md)
-| [Runtime guide](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/pipeline-runtime-operations.md)
+| [Asset management](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/asset-management.md)
+| [Run recovery](https://github.com/retail-ai-inc/aigear/blob/HEAD/docs/troubleshooting-logs.md#recover-an-interrupted-run)

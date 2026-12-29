@@ -1,13 +1,13 @@
 # CLI Reference
 
-All CLI entry points are installed as standalone commands by `pip install aigear`.
+This reference describes the entry points in the current checkout. Install the [`aigear` package](dependency-management.md#start-a-project) in the environment where you run these commands. Check that the installed version supports the commands you plan to use.
 
 | Command | Description |
 |---|---|
 | `aigear-init` | Initialize a new project scaffold |
-| `aigear-infra` | Create infrastructure (buckets, IAM, Pub/Sub, schedulers) |
-| `aigear-task` | Run a pipeline step or start a gRPC model service |
-| [`aigear-assets`](asset-release-operations.md) | Preview, publish, inspect, resume or roll back a managed release. See [JSON error codes and repair procedures](asset-release-operations.md#diagnose-a-failed-delivery) |
+| `aigear-infra` | Provision buckets, IAM, Pub/Sub and other infrastructure. Manage jobs with `aigear-scheduler` |
+| `aigear-task` | Run workflows, inspect or recover runs, and start a gRPC model service |
+| [`aigear-assets`](asset-management.md#model-release) | Manage releases and preview or execute training trash purge. See [JSON error codes and repair procedures](asset-management.md#diagnose-a-failed-delivery) |
 | `aigear-scheduler` | Create a Cloud Scheduler job for pipeline steps |
 | `aigear-image` | Build and optionally push Docker images to Artifact Registry |
 | `aigear-model` | Generate YAML and manage the lifecycle of a gRPC model service (deploy, update, delete, status) |
@@ -28,23 +28,25 @@ aigear-init [--name NAME] [--pipeline_versions VERSIONS] [--dev]
 | Argument | Default | Description |
 |---|---|---|
 | `--name` | `template_project` | Project name (used as the directory name) |
-| `--dev` | off | Defer package selection and locking. See [the three source options](dependency-management.md#choose-an-aigear-source). |
+| `--dev` | off | Skip automatic locking for [development and testing](dependency-management.md#development-and-testing-only). |
 | `--pipeline_versions` | `pipeline_version_1` | Comma-separated pipeline version names, e.g. `v1,v2` |
 
-Without `--dev`, initialization runs `uv lock --project uv_env` whenever
-the lock is missing. A stable CLI pins its own version. With a local or
-prerelease CLI, uv resolves a published Aigear release and records it in
-`uv_env/uv.lock`. For release 0.2.1 the generated training command specifies
-each step explicitly. If locking fails, the CLI exits with status 1 and
-preserves the files for a retry.
+For a new project, install the published package and run the standard initializer.
 
-Only `--dev` skips automatic locking. It takes no path. New development
-projects include an unpinned `"aigear"` dependency and commented examples
-under `[tool.uv.sources]`. Existing manifests and locks are preserved.
+```sh
+python -m pip install -U aigear
+aigear-init --name my_project --pipeline_versions v1,v2
+```
 
-In developer mode, choose local source, a wheel or a compatible PyPI release in
-`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
-the project root.
+A stable CLI pins its own `aigear` version in the new workspace. A local or
+prerelease CLI leaves the dependency unpinned so uv can resolve a published
+release. Initialization preserves existing manifests and runs
+`uv lock --project uv_env` when the lock is missing. If locking fails, the CLI
+exits with status 1 and keeps the generated files for a retry.
+
+`--dev` takes no path. It skips automatic locking and adds commented source
+examples to a new workspace. See [package selection and compatibility](dependency-management.md#choose-an-aigear-source)
+before locking a development project.
 
 The sample configuration contains one entry per requested version. Both Compose
 commands default to the first. Names accept ASCII letters, digits, underscores
@@ -66,7 +68,7 @@ aigear-infra {--create | --update | --delete | --status}
 | Argument | Description |
 |---|---|
 | `--create` | Initialize GCP infrastructure resources. |
-| `--update` | Update resources that support update: Cloud Build trigger (config) and Kubernetes cluster (node count, autoscaling). Resources that do not support update are skipped with a log message. |
+| `--update` | Update the Cloud Build trigger and Kubernetes node settings, and check the training bucket for conflicting lifecycle rules. Resources that do not support update are skipped with a log message. |
 | `--delete` | Delete GCP infrastructure resources (see deletion phases below). Note: Cloud KMS keyrings cannot be deleted (a GCP platform limitation); key versions are scheduled for destruction but the keyring itself persists. |
 | `--status` | Query and display the live state of all GCP infrastructure resources (including Eventarc Pub/Sub trigger when applicable). |
 
@@ -98,7 +100,7 @@ Pub/Sub topic deletion removes any remaining subscriptions on that topic before 
 - `--create`, `--update`, and `--delete` exit with code **0** on success and **1** on any operation or preflight failure, including blocked phases. Independent steps continue where possible so the summary includes their results. Invalid arguments retain argparse's exit code **2**.
 - `--status` reports `EXISTS`, `NOT_FOUND`, `PARTIAL`, or `ERROR`. A KMS keyring without its configured key is `PARTIAL` and counts toward the partial-resource total. Per-resource query errors appear in the table; the status query itself keeps its existing exit-code behavior.
 - If the GCP default subnet is not yet ready, Pre-VM Image creation makes up to 5 attempts per zone with a 30-second wait between attempts, then tries the next fallback zone (`a`, `b`, `c`). Capacity exhaustion moves directly to the next zone; unrelated errors propagate.
-- Requires owner-level GCP permissions. Recommended to run from Cloud Shell.
+- Use a provisioning identity with permissions for the configured resources and IAM bindings. Check the selected project before applying changes.
 - Existing Cloud Function source is not redeployed: `--create` re-applies timeout and invoker permissions, while `--update` skips function updates. To deploy revised source, follow [the explicit redeployment procedure](troubleshooting-logs.md#redeploy-existing-cloud-function-source).
 
 ---
@@ -120,13 +122,15 @@ aigear-task workflow --version VERSION [--step STEP_NAME] [--idempotency-key BAT
 aigear-task status --version VERSION [--run-id RUN_ID] [--json]
 aigear-task history --version VERSION [--limit 20] [--before RUN_ID] [--json]
 aigear-task inspect --version VERSION [--apply] [--json]
-aigear-task recover --version VERSION --run-id RUN_ID [--verify-deployment] [--dry-run]
-aigear-task resume --version VERSION --run-id RUN_ID [--dry-run]
+aigear-task recover --version VERSION --run-id RUN_ID [--verify-deployment] [--dry-run | --apply --plan-id PLAN_ID] [--json]
+aigear-task resume --version VERSION --run-id RUN_ID [--dry-run | --apply --plan-id PLAN_ID] [--json]
 ```
 
 Ordinary runs accept floating image tags and require no input version. Local business keys require a fixed `AIGEAR_RUNTIME_REVISION` and `AIGEAR_INPUT_VERSION`. Reusing a key with a different plan fails. Start a new batch to retrain after failure.
 
-Inspect the allowed actions and blockers before applying a preview. Replace `--dry-run` with `--apply --plan-id PLAN_ID` on the same command. Recovery can finish cleanup or repair an archive. Resume requires matching immutable inputs and code or a verified cloud queue. Deployment verification checks existing resources without repeating the deployment. Automatic inspection with writes requires `runtime.auto_recover=true`. A new preview is required after a workspace generation or deployment resource changes.
+Inspect the allowed actions and blockers before applying a preview. Replace `--dry-run` with `--apply --plan-id PLAN_ID` on the same command. Recovery can finish cleanup or repair an archive. Resume requires matching immutable inputs and code or a verified cloud queue. Deployment verification checks existing resources without repeating the deployment. A new preview is required after a workspace generation or deployment resource changes.
+
+`inspect` performs one check. It is read-only by default. An external caller must invoke `inspect --apply` with `runtime.auto_recover=true` to allow automatic archive repair, finalization or dispatch of a verified cloud successor. The setting creates no timer. An interrupted model fit, an uncertain deployment and a pending model publication need separate investigation. See [recovery decisions](troubleshooting-logs.md#recover-an-interrupted-run).
 
 #### Subcommand: `grpc`
 
@@ -139,6 +143,22 @@ aigear-task grpc --version VERSION
 | Argument | Description |
 |---|---|
 | `--version` | Pipeline version (e.g., `logistic_regression`) |
+
+---
+
+### `aigear-assets`
+
+Use the Run ID of a sealed pipeline snapshot or the asset ID returned by a manual import. Release status and resume take the delivery operation ID. A task Run ID and a delivery operation ID serve different purposes.
+
+```text
+aigear-assets register-to-release-gcs --version VERSION [--asset-id ID] [--extra-file PATH] [--path PREFIX] [--dry-run] [--expected-plan-id PLAN_ID] [--json]
+aigear-assets rollback --version VERSION [--path PREFIX] [--dry-run] [--expected-plan-id PLAN_ID] [--json]
+aigear-assets status --version VERSION --operation-id OP_ID [--json]
+aigear-assets resume --version VERSION --operation-id OP_ID [--json]
+aigear-assets purge-trash --version VERSION --older-than-days DAYS [--execute] [--json]
+```
+
+Preview publication and rollback with `--dry-run` before writing. Repeat `--extra-file` for each required preprocessing file. Trash purge defaults to preview and requires `--execute` for deletion. See the [model release guide](asset-management.md#model-release) for selection, rollback and interrupted delivery.
 
 ---
 
@@ -164,18 +184,19 @@ aigear-scheduler <command> --version VERSION [--step_names STEPS] [--scope full|
 | Argument | Default | Description |
 |---|---|---|
 | `--version` | — | Pipeline version (required for all commands) |
-| `--step_names` | — | Comma-separated step names, e.g. `fetch_data,training` (required for `--create` / `--update`) |
+| `--step_names` | — | Comma-separated step names, e.g. `fetch_data,preprocessing,training` (required for `--create` / `--update`) |
 | `--scope` | `full` | Create and update only. Use `single` for one explicit step. A one-step full pipeline retains `full`. |
 | `--env` | `staging` | Deployment environment for model service: `staging` or `production` |
 
 **Examples**
 
 ```bash
-# Create a scheduler job for two pipeline steps
-aigear-scheduler --create --version logistic_regression --step_names fetch_data,training
+# Include preprocessing so training can read features from this run.
+steps=fetch_data,preprocessing,training,model_service
+aigear-scheduler --create --version logistic_regression --step_names "$steps" --env staging
 
-# Update the schedule or message body
-aigear-scheduler --update --version logistic_regression --step_names fetch_data,training --env production
+# Refresh an existing job after changing configuration or deployment images.
+aigear-scheduler --update --version logistic_regression --step_names "$steps" --env staging
 
 # Trigger an immediate run without waiting for the cron schedule
 aigear-scheduler --run --version logistic_regression
@@ -185,7 +206,7 @@ aigear-scheduler --pause  --version logistic_regression
 aigear-scheduler --resume --version logistic_regression
 ```
 
-Job name, schedule and timezone come from the pipeline scheduler block. The topic comes from `aigear.gcp.pub_sub.topic_name`. Create and update generate the same ordered task array. Verify the stored Job before triggering it. Recurring jobs use each publication identity for deduplication.
+Job name, schedule and timezone come from the pipeline scheduler block. The topic comes from `aigear.gcp.pub_sub.topic_name`. Create and update generate the same ordered task array. The scheduler includes `model_service` only when requested and `model_service.release` is true. Regenerate older jobs so the deployment message carries `release_bucket`. Selecting `--env` chooses the YAML inside the service image. Generate that file before building the image. Verify the stored job before triggering it. Recurring jobs use each publication identity for deduplication.
 
 ---
 
@@ -288,11 +309,13 @@ aigear-model --version VERSION {--local | --staging | --production}
 | Argument | Default | Description |
 |---|---|---|
 | `--version` | — | Pipeline version (required for all operations) |
-| `--service_ports` | `50051` | Internal container port(s) |
+| `--service_ports` | `model_service.grpc.port` or `50051` | Prediction port in the manifest. Match the server configuration. |
 | `--replicas` | `1` | Number of service replicas |
 | `--port` | `50051` | External service port |
 
-> **Auto-force:** Passing any of `--service_ports`, `--replicas`, or `--port` automatically overwrites the existing YAML, so the new parameters take effect immediately. `--yaml` always overwrites.
+> **Manifest regeneration** — A deploy or update reuses an existing manifest unless you supply `--service_ports`, `--replicas` or `--port`. The `--yaml` command always overwrites the file. Preserve custom edits and review the diff after changing probe or discovery settings.
+
+The generator defaults to the prediction port for gRPC probes. Configure `health_port` for a dedicated listener and `round_robin` for an additional headless Service. The [gRPC settings](configuration.md#331-grpc-configuration-model_servicegrpc) distinguish the template from the sklearn configuration.
 
 `--version` is required for every operation. Omitting it exits with code **2** before YAML generation or Kubernetes operations. Deployment, update, deletion, and status operations proceed only after the local or GCP context-switch command succeeds; a nonzero exit or timeout aborts the operation. A subsequent kubectl apply, delete, or status failure (including timeout) is logged at ERROR level and raises a `RuntimeError`; the CLI exits with a nonzero code. Nonzero command exits include stdout and stderr in the error message.
 
@@ -336,7 +359,7 @@ aigear-env-schema {--generate | --delete | --show} [--force]
 
 Generation infers fields from the original project JSON; it preserves legacy bucket fields and does not migrate the configuration. The Python equivalent is `AppConfig.generate_env_schema(forced_generate=True)` for a forced update.
 
-Load a generated model through `AppConfig.raw_as(EnvSchema)` or `EnvConfig.get_config_with_schema(EnvSchema)`. These entry points validate bucket settings before passing data to the project model, supply the default retention period for nested configurations, and preserve old fields for legacy schemas. Directly instantiating a generated class provides only its inferred structural validation. See the [bucket configuration guide](route-guide.md#211-storage-bucket-bucket) for defaults and compatibility rules.
+Load a generated model through `AppConfig.raw_as(EnvSchema)` or `EnvConfig.get_config_with_schema(EnvSchema)`. These entry points validate bucket settings before passing data to the project model, supply the default retention period for nested configurations, and preserve old fields for legacy schemas. Directly instantiating a generated class provides only its inferred structural validation. See the [bucket configuration guide](configuration.md#211-storage-bucket-bucket) for defaults and compatibility rules.
 
 Framework maintainers regenerate `common/schema/config_schema.py` from the repository root with `python src/aigear/common/dynamic_type.py`, or call `generate_aigear_config_schema()` from `aigear.common.dynamic_type`. This function generates the structure from `template/env.sample.json`, corrects defaults, optional fields, and bucket constraints, then validates the corrected model against the sample. Optional `env_sample` and `output_path` arguments accept custom paths. The `__main__` block calls this function; the existing `auto_aigear_schema()` generates only the inferred structure and does not apply these corrections. Framework models can be imported directly without runtime subclasses.
 

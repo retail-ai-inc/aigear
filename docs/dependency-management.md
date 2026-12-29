@@ -7,28 +7,24 @@ from Windows or macOS. Run application code in the containers.
 
 ## Start a project
 
+Install the published `aigear` package in a dedicated Python 3.12 environment.
+Run `aigear-init` from the parent directory of your new project.
+
 ```sh
+python -m pip install -U aigear
 aigear-init --name my_project --pipeline_versions v1,v2
 cd my_project
 ```
 
-Without `--dev`, initialization runs `uv lock --project uv_env` whenever
-the lock is missing. A stable CLI pins its own version. With a local or
-prerelease CLI, uv resolves a published Aigear release and records it in
-`uv_env/uv.lock`. For release 0.2.1 the generated training command specifies
-each step explicitly. If locking fails, the CLI exits with status 1 and
-preserves the files for a retry.
+With a stable release, `aigear-init` pins the installed `aigear` version in
+`uv_env/pyproject.toml`. It runs `uv lock --project uv_env` if the lock is
+missing. Both generated Dockerfiles install their dependencies from that lock.
+You can use the Dockerfiles as generated.
 
-Only `--dev` skips automatic locking. It takes no path. New development
-projects include an unpinned `"aigear"` dependency and commented examples
-under `[tool.uv.sources]`. Existing manifests and locks are preserved.
-
-In developer mode, choose local source, a wheel or a compatible PyPI release in
-`uv_env/pyproject.toml` **before** running `uv lock --project uv_env` from
-the project root. See [Manual migration](dependency-migration.md)
-to move an existing project.
-
-See [Choose an Aigear source](#choose-an-aigear-source) for the three options.
+Initialization preserves existing manifests and locks. If locking fails,
+the CLI exits with status 1 and leaves the files in place for a retry.
+See [package selection](#choose-an-aigear-source) for version compatibility
+and [migration steps](#migrate-an-existing-project-to-uv) for an existing project.
 
 ## Choose where a package belongs
 
@@ -87,6 +83,12 @@ docker compose -f docker-compose-pl.yml run --rm pipeline_training /opt/venv/pl/
 docker compose -f docker-compose-ms.yml run --rm model_service /opt/venv/ms/bin/python -V
 ```
 
+Generated Compose files use local project-scoped tags and `pull_policy: never`. Build before starting a service. Set `AIGEAR_PL_IMAGE` and `AIGEAR_MS_IMAGE` in the Compose environment to override the tags. For local Kubernetes, the MS tag must match the image in `grpc_deployment_local.yaml`. Alternatively, use `aigear-image --create --all` to build the configured Artifact Registry names locally.
+
+The [sklearn tutorial](tutorial.md#1-prepare-a-fresh-project) adds
+`numpy==2.4.2` and `scikit-learn==1.8.0` to the shared project. The scaffold
+leaves the choice of ML libraries to you.
+
 Both Dockerfiles copy all workspace manifests and the lock into `/uv_env`.
 Each runs `uv sync --locked --no-dev` with its own member and
 `UV_PROJECT_ENVIRONMENT`. BuildKit caches downloads. Source-only changes
@@ -98,6 +100,34 @@ Rebuild both images when common versions change. Train a small model, load
 it in the service, and compare predictions on known inputs. Test previously
 deployed models before rolling out a library upgrade. A common lock alone
 does not guarantee compatibility with a model saved by an older build.
+
+## Migrate an existing project to uv
+
+Work on a branch. Record the current image tags, package versions and a
+prediction from a known input. Keep the original dependency files and the
+matching model and preprocessing files until the migration is verified.
+
+1. Install the intended `aigear` release and run
+   `aigear-init --name workspace_reference` in a separate directory. Use the
+   generated `uv_env/` as the starting point for the existing project.
+2. [Assign dependencies](#choose-where-a-package-belongs) to the shared,
+   training and serving manifests. Check private sources and local paths.
+   [Regenerate the lock](#review-and-update-the-lock) and compare resolved
+   versions with the working environment.
+3. Compare both Dockerfiles, Compose files and ignore rules with the reference.
+   Preserve OS packages, entry points, secret handling and the paths selected
+   by `venv_pl` and `model_service.venv_ms`. Include the full workspace in each
+   build context, including Cloud Build. Share the complete local `asset/`
+   tree between containers, including `.aigear-local/`.
+4. [Build both images](#build-and-verify). Load the saved model and its
+   preprocessing files, then compare the prediction with the recorded result.
+   Train and serve a new model for each pipeline version. If the asset layout
+   also changes, follow the [asset migration guide](asset-management.md#migration-from-legacy-versions)
+   in an isolated workspace.
+5. Once all consumers have switched, remove obsolete requirements and commit
+   the manifests, lock and build configuration together. If verification fails,
+   revert the migration together and redeploy the recorded images with their
+   matching model and preprocessing files.
 
 ## Change Python or uv
 
@@ -133,82 +163,49 @@ manage separate workspaces with their own locks and Docker build steps.
 
 ## Choose an Aigear source
 
-```sh
-aigear-init --name demo --pipeline_versions v1,v2 --dev
-cd demo
-```
+### Published package (default)
 
-The generated `[tool.uv.sources]` table includes two commented examples.
-Edit and uncomment one entry for a checkout or wheel. Leave both commented
-for PyPI. Keep only one table header in the file.
-
-Pick **one** option below. Edit the existing dependency in
-`uv_env/pyproject.toml`. If an earlier initialization pinned an unpublished
-development build, replace that pin first. Re-running initialization preserves it.
-Do not run `uv add` or `uv lock` until the source is configured.
-
-### 1. Reference a local checkout
-
-Use `"aigear"` in the root dependencies and add this entry to the root TOML.
-
-```toml
-[tool.uv.sources]
-aigear = { path = "../../../aigear" }
-```
-
-The path is relative to `demo/uv_env/`. This example assumes sibling
-repositories `aigear/` and `aigear_sklearn_pipeline/` with `demo/` inside
-the latter. Point to the repository root containing `pyproject.toml`, not
-`src/aigear/`. All machines resolving the lock need that checkout.
-The generated Docker context excludes external directories. For the supplied
-Dockerfiles use option 2 or 3 before building and regenerate the lock.
-
-### 2. Build your own wheel
-
-Run `uv build --wheel` from the Aigear checkout. Copy the resulting
-`dist/*.whl` file into `demo/wheels/`.
-
-For an unpublished version, put the wheel in a project-level `wheels/`
-directory. Match the Aigear pin to the wheel version in `uv_env/pyproject.toml`.
-For example, for `aigear==0.3.0`, add this source to the root project.
-
-```toml
-[tool.uv.sources]
-aigear = { path = "../wheels/aigear-0.3.0-py3-none-any.whl" }
-```
-
-Insert `COPY wheels/ /wheels/` before the sync step in both Dockerfiles.
-Regenerate the lock and check the wheel hash after replacing a build.
-The generated Git ignore rules exclude wheels. Provide the identical
-artifact to Cloud Build before Docker starts, or use a published package.
-To switch back, remove the source and copy steps, set a published pin,
-and regenerate the lock.
-
-### 3. Use a published PyPI release
-
-Remove the Aigear entry from `[tool.uv.sources]` and remove any wheel copy
-steps. Replace the dependency with `"aigear==X.Y.Z"`, substituting an actual
-published version. Check available versions with `python -m pip index versions aigear`.
-Verify the release supports `aigear-task workflow --version NAME` without
-`--step`. For example, 0.2.1 requires separate steps.
-
-### Lock after configuring the source
+Use the `aigear` package from PyPI for the host CLI and both images. A fresh
+project created with a stable CLI already has the matching dependency.
+To upgrade an existing project, install the desired release on the host,
+update the `aigear` pin in `uv_env/pyproject.toml` and refresh the lock.
 
 ```sh
+python -m pip show aigear
 uv lock --project uv_env
 uv lock --project uv_env --check
 ```
 
-If uv reports an unavailable development version for Linux while you are on
-Windows, inspect the Aigear pin and source first. The Linux marker belongs to
-the target images.
+Check that the selected release supports your configuration and commands.
+For example, 0.2.1 requires legacy bucket fields and separate workflow steps.
+If automatic locking selects 0.2.1, initialization adjusts the training
+command but leaves the nested bucket sample unchanged. The sklearn tutorial
+requires the newer asset and workflow APIs.
+
+### Development and testing only
+
+A local or prerelease CLI leaves `aigear` unpinned in a new project so uv can
+resolve a published version. If you need to test unreleased framework changes,
+`aigear-init --dev` skips automatic locking and adds commented source examples
+to a new `uv_env/pyproject.toml`. Choose one before generating the lock.
+
+- **Local checkout**. Set the `aigear` source to the framework repository
+  relative to `uv_env/pyproject.toml`. Docker builds cannot read directories
+  outside the build context.
+- **Local wheel**. For integration tests of an unpublished package, make
+  the same file available to uv and both Docker builds. Keep its relative
+  path consistent with the source in `uv_env/pyproject.toml`.
+
+To return to the published package, remove the local `aigear` source and
+any test-only copy steps, set the published version and refresh the lock.
+Keep the `aigear-common` workspace sources in the two member manifests.
 
 ## Troubleshooting
 
 | Symptom | Action |
 | --- | --- |
 | uv executable missing | Install uv on PATH and run the lock command in the project. |
-| Aigear version unavailable | Check the package index and exact version, or supply a matching wheel. |
+| Aigear version unavailable | Check that the pinned version is published and available from the configured package index. |
 | Missing member in Docker | Check the build context and both Dockerfile-specific ignore files. |
 | Stale lock | Run the lock command, review the diff and commit it. |
 | Incorrect runtime path | Compare the literal environment names in both Dockerfiles with the pipeline configuration. |
