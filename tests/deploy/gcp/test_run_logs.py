@@ -371,7 +371,7 @@ def test_discover_runs_merges_initialized_and_failure_for_same_run(monkeypatch):
 
     assert len(runs) == 1
     assert runs[0].run_id == "same-run"
-    assert runs[0].run_started_at_utc == "2026-06-03T02:00:00.000Z"
+    assert runs[0].run_started_at_utc == "2026-06-03T01:00:00.000Z"
     assert runs[0].exit_code == "docker_image_not_found"
     assert runs[0].last_event == "vm_step_failed"
 
@@ -951,3 +951,71 @@ def test_format_step_timeline_aligns_long_timestamps():
     assert first_row.index("2026-06-10T06:02:03.306379868Z") == header.index("FINISHED (UTC)")
     assert second_row.index("2026-06-10T06:06:54.293999910Z") == header.index("FINISHED (UTC)")
     assert first_row.index("5s") == header.index("DURATION")
+
+
+def test_actual_v2_events_and_incident_shapes(monkeypatch):
+    import json
+    from pathlib import Path
+    root = Path(__file__).parents[2] / "infrastructure/gcp"
+    def events(name):
+        return [{"jsonPayload": p} for p in json.loads((root / name).read_text())]
+    runs = events("run-events.json")
+    native = events("native-events.json")
+    assert [row.status for row in build_step_timeline(runs[::-1])] == ["OK"] * 4
+    assert build_step_timeline(native[::-1])[0].status == "OK"
+    monkeypatch.setattr(run_logs.AigearConfig, "get_config", lambda: SimpleNamespace(
+        gcp=SimpleNamespace(gcp_project_id="test")))
+    def event(run, step, name, start, source="cloud_function", **fields):
+        return {"timestamp": "2026-12-24T01:02:03Z", "jsonPayload": dict(
+            pipeline_version="lr", run_id=run, step_name=step, log_source=source, event=name,
+            run_started_at_utc=start, **fields)}
+    start = "2026-12-23T15:00:00Z"
+    failure = event("failure", "training", "pipeline_step_failed", start, "ml_pipeline", error_message="bad labels")
+    terminal = event("failure", "training", "managed_run_failed", start)
+    vm = event("success", "model_service", "vm_created_in_zone", "2026-12-24T00:00:00Z")
+    previous = event("yesterday", "training", "managed_run_failed", "2026-12-23T14:59:59Z")
+    for entries in ([failure, terminal, previous, vm], [vm, previous, terminal, failure, failure]):
+        monkeypatch.setattr(run_logs, "read_logs", lambda **kw: entries)
+        results = discover_runs("lr", "2026-12-24", "Asia/Tokyo")
+        assert [item.run_id for item in results] == ["success", "failure"]
+        assert results[1].last_event == "managed_run_failed"
+        assert results[1].status == "FAILED"
+    assert build_step_timeline([vm])[0].status == "UNKNOWN"
+    unknown = event("timeout", "fetch_data", "managed_vm_dispatch_unconfirmed", start)
+    assert build_step_timeline([unknown])[0].status == "UNKNOWN"
+    assert build_step_timeline([terminal, failure])[0].detail == "bad labels"
+
+
+def test_refresh_incomplete_isolated_cache_and_limits(tmp_path, monkeypatch, capsys):
+    from aigear.deploy.gcp import logs_discovery_cache
+    monkeypatch.setattr(logs_discovery_cache, "CACHE_FILE_PATH", tmp_path / "cache.json")
+    config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id="project"))
+    monkeypatch.setattr(run_logs.AigearConfig, "get_config", lambda: config)
+    calls = []
+    def read(**kwargs):
+        calls.append(kwargs)
+        return [{"jsonPayload": dict(run_id="same", pipeline_version="v1", step_name="training",
+            event="pipeline_step_started" if len(calls) == 1 else "managed_run_succeeded",
+            requested_steps=["training"], committed_steps=["training"], archive_status="archived")}]
+    monkeypatch.setattr(run_logs, "read_logs", read)
+    def query(version="v1", limit=2):
+        return query_logs_by_run_id("same", None, None, limit, version=version)
+    assert query() != query()
+    assert query() and len(calls) == 2
+    assert query("v2") == []
+    config.gcp.gcp_project_id = "another"
+    assert query() and len(calls) == 4
+    query(limit=1)
+    assert "truncated" in capsys.readouterr().err
+
+
+def test_native_deployment_failure_shows_stage_without_command_output():
+    rows = build_step_timeline([
+        _entry("2026-12-25T05:21:00Z", {
+            "log_source": "native_deployment", "event": "pipeline_step_failed",
+            "step_name": "model_service", "failure_stage": "deployment_yaml_extract",
+            "exit_code": 1, "run_id": "run",
+        }),
+    ])
+    assert rows[0].status == "FAILED"
+    assert rows[0].detail == "deployment_yaml_extract"

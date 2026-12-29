@@ -38,7 +38,7 @@ def test_get_argument_accepts_all_log_source(monkeypatch):
 def test_gcp_logs_default_queries_all_steps(monkeypatch, capsys):
     captured: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         captured.append(step)
         return []
 
@@ -56,7 +56,7 @@ def test_gcp_logs_default_queries_all_steps(monkeypatch, capsys):
 def test_gcp_logs_step_all_queries_all_steps(monkeypatch, capsys):
     captured: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         captured.append(step)
         return []
 
@@ -82,7 +82,7 @@ def test_gcp_logs_step_all_queries_all_steps(monkeypatch, capsys):
 def test_gcp_logs_step_training_filters_single_step(monkeypatch, capsys):
     captured: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         captured.append(step)
         return []
 
@@ -106,7 +106,7 @@ def test_gcp_logs_step_training_filters_single_step(monkeypatch, capsys):
 
 
 def test_gcp_logs_format_concise_shows_timeline(monkeypatch, capsys):
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         if log_source == "cloud_function":
             return [
                 {
@@ -172,7 +172,7 @@ def test_gcp_logs_format_concise_shows_timeline(monkeypatch, capsys):
 def test_gcp_logs_format_concise_default_uses_single_combined_query(monkeypatch, capsys):
     calls: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         calls.append(log_source)
         return [
             {
@@ -198,7 +198,7 @@ def test_gcp_logs_format_concise_default_uses_single_combined_query(monkeypatch,
 
 
 def test_gcp_logs_format_concise_single_step_hides_hint(monkeypatch, capsys):
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         return [
             {
                 "timestamp": "2026-06-03T06:36:11Z",
@@ -248,7 +248,7 @@ def test_gcp_logs_format_concise_single_step_hides_hint(monkeypatch, capsys):
 def test_gcp_logs_with_run_id_all_queries_both_sources(monkeypatch, capsys):
     calls: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         calls.append(log_source)
         return [
             {
@@ -276,7 +276,7 @@ def test_gcp_logs_with_run_id_all_queries_both_sources(monkeypatch, capsys):
     gcp_logs_cli.gcp_logs()
 
     output = capsys.readouterr().out
-    assert calls == ["cloud_function", "ml_pipeline"]
+    assert calls == ["cloud_function", "ml_pipeline", "native_deployment"]
     assert "cloud_function logs" in output
     assert "ml_pipeline logs" in output
 
@@ -284,7 +284,7 @@ def test_gcp_logs_with_run_id_all_queries_both_sources(monkeypatch, capsys):
 def test_gcp_logs_discover_path_all_queries_both_sources(monkeypatch, capsys):
     calls: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         calls.append(log_source)
         return []
 
@@ -320,7 +320,7 @@ def test_gcp_logs_discover_path_all_queries_both_sources(monkeypatch, capsys):
     gcp_logs_cli.gcp_logs()
 
     output = capsys.readouterr().out
-    assert calls == ["cloud_function", "ml_pipeline"]
+    assert calls == ["cloud_function", "ml_pipeline", "native_deployment"]
     assert "Discovered one run: run-456" in output
 
 
@@ -405,7 +405,7 @@ def test_gcp_logs_format_full_prints_json_logs(monkeypatch, capsys):
 
 
 def test_gcp_logs_discover_path_format_concise_shows_timeline(monkeypatch, capsys):
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         return [
             {
                 "timestamp": "2026-06-03T06:36:16Z",
@@ -469,7 +469,7 @@ def test_gcp_logs_discover_path_format_concise_shows_timeline(monkeypatch, capsy
 def test_gcp_logs_with_run_id_single_source_queries_once(monkeypatch, capsys):
     calls: list[str | None] = []
 
-    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int):
+    def _fake_query(run_id: str, step: str | None, log_source: str | None, limit: int, version=None):
         calls.append(log_source)
         return [
             {
@@ -497,3 +497,34 @@ def test_gcp_logs_with_run_id_single_source_queries_once(monkeypatch, capsys):
     output = capsys.readouterr().out
     assert calls == ["cloud_function"]
     assert "ml_pipeline logs" not in output
+
+
+def test_exact_evidence_only_and_ambiguous_versions(monkeypatch, capsys):
+    from types import SimpleNamespace as NS
+    from unittest.mock import Mock
+    from aigear.common import asset_runtime, config
+    from aigear.management import pipeline_runtime
+    import json
+    import pytest
+
+    entries = [dict(jsonPayload=dict(event="vm_created", step_name="model_service",
+                                     run_id="same", pipeline_version="v1", project_name="demo"))]
+    monkeypatch.setattr(gcp_logs_cli, "query_logs_by_run_id", lambda **kw: entries)
+    monkeypatch.setattr(config.AppConfig, "project_name", lambda: "demo")
+    monkeypatch.setattr(config.AigearConfig, "get_config", lambda: NS(gcp=NS(bucket=NS(on=True))))
+    bucket = Mock()
+    monkeypatch.setattr(asset_runtime, "training_bucket", lambda *a, **kw: bucket)
+    read = Mock(return_value=dict(source="summary", status="succeeded",
+                                 requested_steps=["model_service"], committed_steps=["model_service"]))
+    monkeypatch.setattr(pipeline_runtime, "read_run_result", read)
+    monkeypatch.setattr(pipeline_runtime.PipelineRuntime, "status", lambda *a: pytest.fail("must not probe"))
+    def invoke():
+        gcp_logs_cli._print_timeline("same", None, "", 20, show_hint=False, structured=True)
+        return json.loads(capsys.readouterr().out)
+    assert invoke()[0]["steps"][0]["status"] == "OK"
+    read.assert_called_once_with(bucket, "v1", "same")
+    read.side_effect = PermissionError()
+    assert invoke()[0]["steps"][0]["status"] == "UNKNOWN"
+    entries.append(dict(jsonPayload=dict(entries[0]["jsonPayload"], pipeline_version="v2")))
+    assert len(invoke()) == 2
+    assert read.call_count == 2

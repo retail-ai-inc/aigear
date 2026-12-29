@@ -1,0 +1,46 @@
+[
+  {
+    "log_source": "cloud_function",
+    "event": "run_context_initialized",
+    "message": "run_context_initialized",
+    "run_id": "73ccb65e80465e38",
+    "run_started_at_utc": "2026-11-09T00:00:00.000Z",
+    "pipeline_version": "v1",
+    "project_name": "{{PROJECTNAME}}",
+    "requested_steps": [
+      "fetch_data",
+      "preprocessing",
+      "training",
+      "model_service"
+    ],
+    "committed_steps": [],
+    "runtime_schema_version": 2,
+    "event_time": "2026-12-25T03:36:20.684Z",
+    "event_id": "b8104ae271965c7576df1e8b712ed1dca20f98c791d1bc2be85fd1f08cb8b253"
+  },
+  {
+    "log_source": "cloud_function",
+    "event": "managed_run_succeeded",
+    "message": "managed_run_succeeded",
+    "run_id": "73ccb65e80465e38",
+    "run_started_at_utc": "2026-11-09T00:00:00.000Z",
+    "pipeline_version": "v1",
+    "project_name": "{{PROJECTNAME}}",
+    "requested_steps": [
+      "fetch_data",
+      "preprocessing",
+      "training",
+      "model_service"
+    ],
+    "committed_steps": [
+      "fetch_data",
+      "preprocessing",
+      "training",
+      "model_service"
+    ],
+    "archive_status": "archived",
+    "runtime_schema_version": 2,
+    "event_time": "2026-12-25T03:36:20.686Z",
+    "event_id": "4a29e8d13f08c290f3ea9f511d841de37b7d1c22861a5e26243ca2b659ea1578"
+  }
+]

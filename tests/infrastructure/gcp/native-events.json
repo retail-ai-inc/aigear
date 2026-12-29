@@ -1,0 +1,36 @@
+[
+  {
+    "run_id": "run-a",
+    "run_started_at_utc": "2026-01-01T00:00:00.000Z",
+    "pipeline_version": "v1",
+    "step_name": "model_service",
+    "project_name": "test",
+    "attempt_id": "19f610477e25",
+    "log_source": "native_deployment",
+    "execution_type": "native",
+    "runtime_schema_version": 2,
+    "event": "pipeline_step_started",
+    "message": "pipeline_step_started",
+    "event_time": "2026-12-25T03:36:25.880860+00:00",
+    "duration_ms": 0,
+    "exit_code": 0,
+    "event_id": "d542a0165e5606b336b6213fbb9eca13051ee481001f2cbd1b56b69f7133dee0"
+  },
+  {
+    "run_id": "run-a",
+    "run_started_at_utc": "2026-01-01T00:00:00.000Z",
+    "pipeline_version": "v1",
+    "step_name": "model_service",
+    "project_name": "test",
+    "attempt_id": "19f610477e25",
+    "log_source": "native_deployment",
+    "execution_type": "native",
+    "runtime_schema_version": 2,
+    "event": "pipeline_step_finished",
+    "message": "pipeline_step_finished",
+    "event_time": "2026-12-25T03:36:26.508021+00:00",
+    "duration_ms": 1000,
+    "exit_code": 0,
+    "event_id": "7f4daf6281ee534d52c32482d0e377252f0aedd5e2ce42eb0ded7175672b81fa"
+  }
+]

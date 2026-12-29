@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from typing import Any
 
 from aigear.common import run_sh
@@ -26,5 +27,6 @@ def read_logs(filter_expr: str, project_id: str, limit: int) -> list[dict[str, A
     try:
         data = json.loads(output)
     except json.JSONDecodeError:
+        print("Cloud Logging response unreadable. Check access and query limits.", file=sys.stderr)
         return []
     return data if isinstance(data, list) else []
