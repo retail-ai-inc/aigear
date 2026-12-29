@@ -1,12 +1,13 @@
 from __future__ import annotations
 
+import json
 import platform
 from pathlib import Path
 from string import Template
 
 from aigear.common.config import AppConfig, get_project_name
 from aigear.common.constant import ENV_LOCAL, VENV_BASE_DIR
-from aigear.service.grpc.constant import DEFAULT_GRPC_PORT
+from aigear.service.grpc.constant import DEFAULT_GRPC_PORT, isolated_health_port
 from aigear.common.image import get_image_path
 from aigear.common.logger import Logging
 
@@ -64,6 +65,10 @@ def _create_helm_chart(
     model_class_path=None,
     env: str = ENV_LOCAL,
     venv: str = None,
+    startup_module: str | None = None,
+    health_port: int | None = None,
+    service_type: str = "LoadBalancer",
+    round_robin: bool = False,
 ):
     if pipeline_version is None or model_class_path is None:
         print(
@@ -100,6 +105,16 @@ def _create_helm_chart(
             f"          type: DirectoryOrCreate"
         )
 
+    if service_type not in ("ClusterIP", "LoadBalancer"):
+        raise ValueError("Unsupported service type")
+    probe_port = health_port or service_ports
+    startup_check = f"grpc:\n            port: {probe_port}"
+    if startup_module:
+        if not all(part.isidentifier() for part in startup_module.split(".")):
+            raise ValueError("Invalid startup probe module")
+        python = f"{VENV_BASE_DIR}/{venv}/bin/python" if venv else "python"
+        command = json.dumps([python, "-m", startup_module])
+        startup_check = f"exec:\n            command: {command}"
     tpl = Template(_TEMPLATE_PATH.read_text(encoding="utf-8"))
     content = tpl.substitute(
         service_name=service_name,
@@ -109,9 +124,37 @@ def _create_helm_chart(
         service_ports=service_ports,
         port=port,
         grpc_command=grpc_command,
+        startup_check=startup_check,
+        probe_port=probe_port,
+        drain_seconds=45 if round_robin else 20,
+        termination_grace=75 if round_robin else 45,
+        service_type=service_type,
         asset_volume_mount=asset_volume_mount,
         asset_volume=asset_volume,
     )
+    if not isinstance(round_robin, bool):
+        raise ValueError("grpc.round_robin must be a boolean")
+    if round_robin:
+        discovery_name = f"{service_name}-rr"
+        if len(discovery_name) > 63:
+            raise ValueError("Round Robin Service name exceeds 63 characters")
+        content += f"""
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: {discovery_name}
+spec:
+  clusterIP: None
+  publishNotReadyAddresses: false
+  ports:
+    - name: grpc
+      port: {service_ports}
+      targetPort: {service_ports}
+      protocol: TCP
+  selector:
+    app: {service_name}
+"""
     helm_path.write_text(content, encoding="utf-8")
 
 
@@ -134,7 +177,8 @@ def create_helm_file(
     model_class_path = ms_config.get("model_class_path")
     venv = ms_config.get("venv_ms")
 
-    service_ports = service_ports or DEFAULT_GRPC_PORT
+    grpc = ms_config.get("grpc") or {}
+    service_ports = service_ports or grpc.get("port") or DEFAULT_GRPC_PORT
     replicas = replicas if replicas is not None else 1
     port = port or DEFAULT_GRPC_PORT
 
@@ -158,5 +202,9 @@ def create_helm_file(
         model_class_path=model_class_path,
         env=env,
         venv=venv,
+        startup_module=grpc.get("startup_probe_module") if env != ENV_LOCAL else None,
+        health_port=isolated_health_port(grpc, service_ports),
+        service_type=grpc.get("service_type", "LoadBalancer"),
+        round_robin=grpc.get("round_robin", False),
     )
     return helm_path
