@@ -22,7 +22,7 @@ def wait_until_closed(server: Any) -> None:
         pass
     finally:
         signal.signal(signal.SIGTERM, previous)
-        server.stop(grace=None)
+        server.stop(grace=15).wait(timeout=16)
 
 
 @contextmanager

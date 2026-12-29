@@ -25,7 +25,8 @@ def test_sigterm_exits_server_wait(monkeypatch):
     features.wait_until_closed(server)
     shutdown.set.assert_called_once()
     install.assert_called_with(SIGTERM, "previous")
-    server.stop.assert_called_once_with(grace=None)
+    server.stop.assert_called_once_with(grace=15)
+    server.stop.return_value.wait.assert_called_once_with(timeout=16)
 
 
 def test_predict_converts_protobuf_request_and_response():
@@ -114,6 +115,30 @@ def test_missing_model_module_does_not_start_server(runtime, monkeypatch):
     run.assert_not_called()
 
 
+def test_parent_health_waits_for_all_workers_and_stops_on_exit(monkeypatch):
+    first, second = Mock(), Mock()
+    first.poll.return_value = True
+    second.poll.side_effect = [False, True]
+    first.recv.return_value = second.recv.return_value = "ready"
+    worker = Mock()
+    worker.is_alive.side_effect = [True, True, False]
+    status = Mock()
+    server = Mock()
+    monkeypatch.setattr(service.grpc, "server", Mock(return_value=server))
+    monkeypatch.setattr(service.health, "HealthServicer", Mock(return_value=status))
+    monkeypatch.setattr(service.health_pb2_grpc, "add_HealthServicer_to_server", Mock())
+    with pytest.raises(RuntimeError, match="exited unexpectedly"):
+        service._serve_health("localhost:50052", [worker, Mock()], [first, second])
+    code = service.health_pb2.HealthCheckResponse
+    assert [call.args for call in status.set.call_args_list] == [
+        ("", code.NOT_SERVING), ("ML", code.NOT_SERVING),
+        ("", code.SERVING), ("ML", code.SERVING),
+    ]
+    assert second.poll.call_count == 2
+    status.enter_graceful_shutdown.assert_called_once()
+    server.stop.assert_called_once()
+
+
 def test_sentry_receives_configured_environment(runtime, monkeypatch):
     grpc_config = runtime[0]["model_service"]["grpc"]
     grpc_config["sentry"] = {"on": True, "dsn": "https://example", "traces_sample_rate": 0.25}
@@ -123,3 +148,58 @@ def test_sentry_receives_configured_environment(runtime, monkeypatch):
     monkeypatch.setattr(service, "sentry_init", init)
     service.grpc_service("v1", "pkg.ModelService")
     init.assert_called_once_with(dsn="https://example", traces_sample_rate=0.25, environment="staging")
+
+def test_isolated_supervisor_stops_peers_on_failure(monkeypatch):
+    workers = [Mock(), Mock()]
+    for worker in workers:
+        worker.is_alive.return_value = False
+    factory = Mock(side_effect=workers)
+    monkeypatch.setattr(service.multiprocessing, "Process", factory)
+    def fail(address, children, ready):
+        assert children == workers and len(ready) == 2
+        assert all(w.start.called for w in children)
+        raise RuntimeError("worker died")
+    monkeypatch.setattr(service, "_serve_health", fail)
+    with pytest.raises(RuntimeError, match="worker died"):
+        service._supervise("localhost:1", None, {}, 2, "localhost:2")
+    assert factory.call_args.kwargs["args"][-1].closed
+    for worker in workers:
+        worker.join.assert_called_once()
+
+
+def test_health_startup_timeout_never_serves(monkeypatch):
+    status, server, control = Mock(), Mock(), Mock()
+    control.poll.return_value = False
+    monkeypatch.setattr(service, "time", SimpleNamespace(monotonic=Mock(side_effect=[0, 91])))
+    monkeypatch.setattr(service.grpc, "server", Mock(return_value=server))
+    monkeypatch.setattr(service.health, "HealthServicer", Mock(return_value=status))
+    monkeypatch.setattr(service.health_pb2_grpc, "add_HealthServicer_to_server", Mock())
+    with pytest.raises(TimeoutError, match="90 seconds"):
+        service._serve_health("localhost:50052", [Mock()], [control])
+    assert all(call.args[1] == service.health_pb2.HealthCheckResponse.NOT_SERVING
+               for call in status.set.call_args_list)
+    status.enter_graceful_shutdown.assert_called_once()
+    server.stop.assert_called_once()
+
+
+def test_control_pipe_reports_ready_and_drains_on_shutdown(monkeypatch):
+    server, control = Mock(), Mock()
+    monkeypatch.setattr(service.grpc, "server", Mock(return_value=server))
+    monkeypatch.setattr(service.grpc_pb2_grpc, "add_MLServicer_to_server", Mock())
+    monkeypatch.setattr(service.health_pb2_grpc, "add_HealthServicer_to_server", Mock())
+    control.send.side_effect = lambda message: server.start.assert_called_once()
+    control.recv.return_value = "stop"
+    service._run_server("localhost:50051", Mock(), {"health_port": 50052}, control)
+    control.send.assert_called_once_with("ready")
+    control.recv.assert_called_once()
+    server.stop.assert_called_once_with(grace=15)
+
+def test_opt_in_backend_id_keeps_release_metadata(monkeypatch):
+    monkeypatch.setenv("AIGEAR_GRPC_BACKEND_ID", "pod-1")
+    context = Mock()
+    model = Mock(aigear_release_id="release")
+    model.predict.return_value = [1]
+    service.MLServicer(model).Predict(grpc_pb2.MLRequest(), context)
+    context.set_trailing_metadata.assert_called_once_with(
+        (("aigear-release-id", "release"), ("aigear-backend-id", "pod-1"))
+    )
