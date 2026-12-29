@@ -10,6 +10,7 @@ from typing import Optional
 class TrainBucket(BaseModel):
     model_config = ConfigDict(extra="forbid")
     bucket_name: str
+    keep_latest: Optional[int] = Field(default=None, strict=True, gt=0)
     trash_retention_days: int = Field(default=30, strict=True, gt=0)
 
 

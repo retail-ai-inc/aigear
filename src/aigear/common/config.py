@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Type, TypeVar
 
@@ -159,7 +160,7 @@ class AppConfig:
             if bucket.train_bucket.trash_retention_days is not None:
                 # Supply defaults to generated project schemas without changing
                 # the raw cache. Old project schemas still see their old fields.
-                gcp = {**gcp, "bucket": bucket.model_dump()}
+                gcp = {**gcp, "bucket": bucket.model_dump(exclude_none=True)}
                 raw = {**raw, "aigear": {**aigear, "gcp": gcp}}
         return model.model_validate(raw)
 
@@ -187,6 +188,16 @@ class AppConfig:
             class_name="EnvSchema",
             forced_generate=forced_generate,
         )
+        if output_path.is_file():
+            # JSON inference makes the sample count mandatory. Keep generated
+            # projects loadable after removing the setting or resetting to null.
+            source = output_path.read_text(encoding="utf-8")
+            updated = re.sub(
+                r"(?m)(^class TrainBucket\(BaseModel\):\n(?:    .*\n)*?    keep_latest: ).*$",
+                r"\g<1>int | None = None", source,
+            )
+            if updated != source:
+                output_path.write_text(updated, encoding="utf-8")
 
     @classmethod
     def delete_env_schema(cls) -> None:
