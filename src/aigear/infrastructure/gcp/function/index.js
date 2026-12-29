@@ -341,7 +341,7 @@ NATIVE_EVENT
 }
 
 management_transition() {
-  python3 - "$1" '${esc(JSON.stringify(assetContext))}' "\${2:-}" <<'AIGEAR_GUARD_PY'
+  python3 - "$1" '${esc(JSON.stringify(assetContext))}' "\${2:-}" "\${deploy_json:-}" <<'AIGEAR_GUARD_PY'
 ${readFileSync(new URL('./management_guard.py', import.meta.url), 'utf8')}
 AIGEAR_GUARD_PY
 }
@@ -442,6 +442,9 @@ fi
   // "cmd || step_exit_code=$?" captures a non-zero exit without triggering set -e.
   const runDeploy = yamlPathInImage ? `
 # ── Deploy step (VM-native kubectl) ──
+deploy_dir=$(mktemp -d) || fatal_error deploy_failed deployment_tempdir 1
+deploy_json="$deploy_dir/aigear-deploy.json"
+trap 'rm -f "$deploy_json" "$deploy_dir/grpc_deployment.yaml" "$deploy_dir/gke-kubeconfig"; rmdir "$deploy_dir" || true' EXIT
 # 1. Extract yaml from image without starting a container
 create_exit_code=0
 DEPLOY_CID=$(docker create '${esc(dockerImage)}' 2> "$error_log") || create_exit_code=$?
@@ -449,7 +452,7 @@ if [ "$create_exit_code" -ne 0 ]; then
   fatal_error docker_image_not_found docker_create "$create_exit_code"
 fi
 cp_exit_code=0
-run_logged_command docker cp "$DEPLOY_CID":'${esc(yamlPathInImage)}' /tmp/grpc_deployment.yaml || cp_exit_code=$?
+run_logged_command docker cp "$DEPLOY_CID":'${esc(yamlPathInImage)}' "$deploy_dir/grpc_deployment.yaml" || cp_exit_code=$?
 docker rm "$DEPLOY_CID" || true
 if [ "$cp_exit_code" -ne 0 ]; then
   fatal_error deploy_failed deployment_yaml_extract "$cp_exit_code"
@@ -459,31 +462,31 @@ fi
 # gkeCluster / gkeZone are inlined at script-generation time by the Cloud Function
 # Explicitly set KUBECONFIG so both gcloud and kubectl use the same file,
 # regardless of which user/HOME the metadata script runner uses.
-export KUBECONFIG=/tmp/gke-kubeconfig
+export KUBECONFIG="$deploy_dir/gke-kubeconfig"
 credentials_exit_code=0
 run_logged_command gcloud container clusters get-credentials '${esc(gkeCluster)}' \
   --region '${esc(gkeZone)}' --project '${esc(CONFIG.projectId)}' || credentials_exit_code=$?
 if [ "$credentials_exit_code" -ne 0 ]; then
-  rm -f /tmp/gke-kubeconfig
-  rm -f /tmp/grpc_deployment.yaml
+  rm -f "$deploy_dir/gke-kubeconfig"
+  rm -f "$deploy_dir/grpc_deployment.yaml"
   fatal_error deploy_failed gke_get_credentials "$credentials_exit_code"
 fi
 
 # 3. Apply (capture exit code without aborting under set -e)
 deploy_exit_code=0
-kubectl create --dry-run=client -f /tmp/grpc_deployment.yaml --validate=false -o json > /tmp/aigear-deploy.json ||
+kubectl create --dry-run=client -f "$deploy_dir/grpc_deployment.yaml" --validate=false -o json > "$deploy_json" ||
   fatal_error deploy_failed deployment_parse 1
 management_transition intent "$management_worker" >/dev/null 2>"$error_log" || fatal_error deploy_failed deployment_intent 1
-run_logged_command kubectl apply -f /tmp/aigear-deploy.json --validate=false || deploy_exit_code=$?
+run_logged_command kubectl apply -f "$deploy_json" --validate=false || deploy_exit_code=$?
 if [ "$deploy_exit_code" -eq 0 ]; then
   management_transition applied "$management_worker" >/dev/null 2>"$error_log" ||
     fatal_error deploy_failed deployment_readiness 1
 else
   management_transition unknown "$management_worker" >/dev/null || exit 1
 fi
-rm -f /tmp/aigear-deploy.json
-rm -f /tmp/gke-kubeconfig
-rm -f /tmp/grpc_deployment.yaml
+rm -f "$deploy_json"
+rm -f "$deploy_dir/gke-kubeconfig"
+rm -f "$deploy_dir/grpc_deployment.yaml"
 
 if [ "$deploy_exit_code" -ne 0 ]; then
   fatal_error deploy_failed kubectl_apply "$deploy_exit_code"

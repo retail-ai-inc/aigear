@@ -13,10 +13,39 @@ SOURCE = Path(__file__).parents[3] / 'src/aigear/infrastructure/gcp/function/man
 
 
 @pytest.fixture
-def supervisor(monkeypatch, tmp_path):
+def guard():
     spec = importlib.util.spec_from_file_location('vm_management_guard', SOURCE)
     guard = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(guard)
+    return guard
+
+
+@pytest.mark.parametrize("url", [
+    "file:///etc/passwd", "http://storage.googleapis.com/o",
+    "https://storage.googleapis.com.example.org/o", "http://metadata.google.internal/other",
+])
+def test_reject_unexpected_endpoint(guard, url):
+    with pytest.raises(ValueError, match="Unexpected deployment endpoint"):
+        with guard.google_request(guard.Request(url), timeout=30):
+            pytest.fail("Unexpected connection")
+
+
+def test_storage_redirect_is_not_followed(guard, monkeypatch):
+    from unittest.mock import MagicMock
+
+    connection = MagicMock()
+    connection.getresponse.return_value.__enter__.return_value.status = 302
+    monkeypatch.setattr(guard, "HTTPSConnection", lambda host, timeout: connection)
+    request = guard.Request("https://storage.googleapis.com/o?generation=1")
+    with pytest.raises(OSError, match="HTTP 302"):
+        with guard.google_request(request, timeout=30):
+            pytest.fail("Unexpected redirect")
+    connection.request.assert_called_once_with("GET", "/o?generation=1", None, {})
+    connection.close.assert_called_once()
+
+
+@pytest.fixture
+def supervisor(guard, monkeypatch, tmp_path):
     identity = dict(run_id='run-a', owner_token='owner', step_attempt_token='attempt',
                     step_name='model_service', gke_project='project', gke_zone='region', gke_cluster='cluster', train_bucket='train', pipeline_version='v1')
     manifest = dict(schema_version=2, runtime=dict(scope="full", requested_steps=["model_service"],
@@ -42,7 +71,7 @@ def supervisor(monkeypatch, tmp_path):
         else:
             value = {'generation': state['generation']}
         return io.BytesIO(json.dumps(value).encode())
-    monkeypatch.setattr(guard, 'urlopen', transport)
+    monkeypatch.setattr(guard, 'google_request', transport)
     state["path"] = tmp_path / "deploy.json"
     state["path"].write_text(json.dumps(dict(kind="Deployment", metadata=dict(name="model"), spec={})))
     return guard, identity, state
@@ -97,7 +126,7 @@ def test_native_deployment_can_deliver_success_after_commit(supervisor, monkeypa
     guard, identity, state = supervisor
     worker = guard.guard('claim', identity)
     applied(guard, identity, worker, state)
-    transport = guard.urlopen
+    transport = guard.google_request
 
     def lose_one_commit_response(request, timeout):
         response = transport(request, timeout)
@@ -106,7 +135,7 @@ def test_native_deployment_can_deliver_success_after_commit(supervisor, monkeypa
             raise TimeoutError('GCS committed but its response was lost')
         return response
 
-    monkeypatch.setattr(guard, 'urlopen', lose_one_commit_response)
+    monkeypatch.setattr(guard, 'google_request', lose_one_commit_response)
     assert guard.guard('commit', identity, worker) == worker
     generation = state['generation']
     assert guard.guard('commit', identity, worker) == worker

@@ -11,9 +11,33 @@ import time
 from pathlib import Path
 import sys
 from urllib.parse import quote, urlencode
-from urllib.request import Request, urlopen
+from urllib.request import Request
 from uuid import uuid4
 from datetime import datetime, timezone
+from contextlib import contextmanager
+from http.client import HTTPConnection, HTTPSConnection, HTTPException
+
+
+METADATA_ENDPOINT = 'http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token'
+
+
+@contextmanager
+def google_request(request, timeout):
+    # Connect directly to fixed hosts. Never follow redirects with credentials.
+    if request.full_url == METADATA_ENDPOINT and request.get_method() == "GET":
+        connection = HTTPConnection("metadata.google.internal", timeout=timeout)
+    elif request.type == "https" and request.host == "storage.googleapis.com":
+        connection = HTTPSConnection("storage.googleapis.com", timeout=timeout)
+    else:
+        raise ValueError("Unexpected deployment endpoint")
+    try:
+        connection.request(request.get_method(), request.selector, request.data, dict(request.header_items()))
+        with connection.getresponse() as response:
+            if not 200 <= response.status < 300:
+                raise OSError(f"Deployment request failed with HTTP {response.status}")
+            yield response
+    finally:
+        connection.close()
 
 
 def release_id(identity, read):
@@ -115,17 +139,17 @@ def deployment_intent(identity, path, operation=None):
                 run_id=identity["run_id"], attempt_id=attempt, manifest_digest=digest)
 
 
-def guard(mode, identity, worker=None, path=Path("/tmp/aigear-deploy.json")):
-    request = Request('http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token',
+def guard(mode, identity, worker=None, path=None):
+    request = Request(METADATA_ENDPOINT,
                       headers={'Metadata-Flavor': 'Google'})
-    with urlopen(request, timeout=30) as response:
+    with google_request(request, timeout=30) as response:
         token = json.load(response)['access_token']
     headers = {'Authorization': 'Bearer ' + token, 'Content-Type': 'application/json'}
     bucket = quote(identity['train_bucket'], safe='')
     key = 'running/' + identity['pipeline_version'] + '/manifest.json'
     resource = 'https://storage.googleapis.com/storage/v1/b/' + bucket + '/o/' + quote(key, safe='')
     def read(url):
-        with urlopen(Request(url, headers=headers), timeout=30) as response:
+        with google_request(Request(url, headers=headers), timeout=30) as response:
             return json.load(response)
     def load():
         meta = read(resource)
@@ -172,6 +196,8 @@ def guard(mode, identity, worker=None, path=Path("/tmp/aigear-deploy.json")):
                 pending[key] != identity[key] for key in ("run_id", "step_name", "step_attempt_token")):
             raise RuntimeError("Invalid pending attempt")
         if mode == "intent":
+            if path is None:
+                raise ValueError('Missing deployment path')
             if pending.get("deployment"):
                 raise RuntimeError("Deployment already started")
             if identity.get("docker_image") and not identity.get("release_bucket"):
@@ -198,9 +224,9 @@ def guard(mode, identity, worker=None, path=Path("/tmp/aigear-deploy.json")):
     url = 'https://storage.googleapis.com/upload/storage/v1/b/' + bucket + '/o?' + urlencode({
         'uploadType': 'media', 'name': key, 'ifGenerationMatch': generation})
     try:
-        with urlopen(Request(url, data=json.dumps(manifest).encode(), headers=headers, method='POST'), timeout=30):
+        with google_request(Request(url, data=json.dumps(manifest).encode(), headers=headers, method='POST'), timeout=30):
             pass
-    except OSError:
+    except (OSError, HTTPException):
         # A response can be lost after GCS commits. Confirm this exact attempt
         # before allowing the startup script to continue to its next action.
         current, _ = load()
@@ -217,4 +243,4 @@ def guard(mode, identity, worker=None, path=Path("/tmp/aigear-deploy.json")):
 
 
 if __name__ == '__main__':
-    print(guard(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3] if len(sys.argv) > 3 else None))
+    print(guard(sys.argv[1], json.loads(sys.argv[2]), sys.argv[3], Path(sys.argv[4]) if sys.argv[4] else None))
