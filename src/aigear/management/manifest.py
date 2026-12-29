@@ -127,6 +127,12 @@ class Execution(Contract):
         return self
 
 
+class PendingWrite(Contract):
+    path: ArtifactPath
+    expected_generation: Generation
+    write_id: Text
+
+
 class PendingStep(Contract):
     run_id: Identifier
     step_name: Text
@@ -134,6 +140,7 @@ class PendingStep(Contract):
     inputs: List[Input] = Field(default_factory=list)
     outputs: List[ArtifactObject] = Field(default_factory=list)
     writes_started: bool = Field(default=False, strict=True)
+    writes: List[PendingWrite] = Field(default_factory=list)
 
     @model_validator(mode="after")
     def validate_outputs(self):
@@ -177,6 +184,14 @@ class PendingOperation(Contract):
     progress: List[VerifiedObject] = Field(default_factory=list)
     target: Optional[Literal["running", "assets"]] = None
     retired_at: Optional[UTCTime] = None
+    started_at: Optional[UTCTime] = None
+    source_manifest_generation: Optional[Generation] = None
+    target_manifest_generation: Optional[Generation] = None
+    backup_manifest_generation: Optional[Generation] = None
+    release_path: Optional[ReleasePath] = None
+    extra_files: List[ArtifactPath] = Field(default_factory=list)
+    predecessor_operation_id: Optional[Text] = None
+    cleanup_targets: List[ObjectVersion] = Field(default_factory=list)
     error: Optional[Annotated[str, StringConstraints(strict=True, min_length=1, max_length=512)]] = None
 
     @model_validator(mode="after")

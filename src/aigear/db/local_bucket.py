@@ -162,12 +162,22 @@ class LocalGCSMock(BucketABC):
         target = resolve_under(self._root, name)
         if row is None:
             try:
-                target.unlink(missing_ok=True)
+                if not target.is_dir():
+                    target.unlink(missing_ok=True)
             except NotADirectoryError:
                 pass  # A failed write below an existing file never created it.
+            parent = target.parent
+            while parent != self._root:
+                try:
+                    parent.rmdir()  # Remove only empty projection directories.
+                except OSError:
+                    break
+                parent = parent.parent
         else:
             data = self._data(row)
             if not target.is_file() or target.read_bytes() != data:
+                if target.is_dir():
+                    target.rmdir()  # Never remove untracked files to make room.
                 atomic_file(target, data)
 
     def _recover(self, transaction):
@@ -246,7 +256,7 @@ class LocalGCSMock(BucketABC):
                                     metadata=metadata, content_type=content_type)
 
     def copy_blob(self, source_blob_name, destination_blob_name, *, destination_bucket=None,
-                  source_generation=None, if_generation_match=None, custom_time=None):
+                  source_generation=None, if_generation_match=None, custom_time=None, metadata=None):
         destination = self if destination_bucket is None else destination_bucket
         if not isinstance(destination, LocalGCSMock):
             raise TypeError("Copy requires two local buckets")
@@ -261,7 +271,7 @@ class LocalGCSMock(BucketABC):
             # Both stores remain locked until the destination pointer commits.
             return destination._put(transactions[str(destination._database)], target_name,
                                     self._data(source), condition, custom_time,
-                                    json.loads(source["metadata"]), source["content_type"])
+                                    json.loads(source["metadata"]) if metadata is None else metadata, source["content_type"])
 
     def delete(self, name, *, if_generation_match):
         name = self._key(name)

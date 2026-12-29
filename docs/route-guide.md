@@ -31,7 +31,7 @@ Configuration is loaded once per process. Set `AIGEAR_ENV_PATH` before starting 
 
 `trash_retention_days` must be a positive integer. Booleans, strings, floating-point numbers, explicit `null`, zero, and negative values raise a Pydantic `ValidationError`. The `bucket`, `train_bucket`, and `release_bucket` nodes reject unknown fields; `release_bucket` accepts only `bucket_name`. Configuration is still validated when `on` is `false`.
 
-Infrastructure creation, updates, deletion, and status queries read the nested bucket names. The retention setting is currently validated only; infrastructure commands do not yet synchronize GCS trash lifecycle rules.
+Infrastructure creation, updates, deletion, and status queries read the nested bucket names. Infrastructure create and update synchronize the training bucket trash lifecycle rule using bucket metageneration conditions; status reports whether that rule matches the configured retention period.
 
 **Existing configurations:** When both direct `bucket.bucket_name` and `bucket.bucket_name_for_release` fields exist, the loader assigns them to `train_bucket.bucket_name` and `release_bucket.bucket_name`. These old names take precedence over any nested bucket settings. An incomplete pair is rejected. To migrate, remove both direct names and use the nested structure shown in the [complete example](#4-complete-envjson-example).
 
@@ -50,9 +50,9 @@ retention_days = bucket.train_bucket.trash_retention_days
 
 `AigearConfig.get_config()` shares this runtime cache. `AppConfig.raw()` and `EnvConfig.get_config_with_json()` expose the original configuration. For project-specific generated models, use `AppConfig.raw_as(EnvSchema)` or `EnvConfig.get_config_with_schema(EnvSchema)` to retain bucket validation and defaults; see [`aigear-env-schema`](cli-reference.md#aigear-env-schema).
 
-**Local storage:** `AssetManagement(..., bucket_on=False)` exposes ordinary files at `asset/buckets/{bucket_name}/{object_path}`; for example, `asset/buckets/train/v1/training/model.bin`. JSON files retain their original names and can be opened directly. The download cache stays at `asset/{pipeline_version}/{data_type}/`. Use backend methods for writes to keep versions and checksums consistent. Version and recovery data stay in the private sibling directory `asset/buckets/.aigear-local/`; back it up with the bucket tree after stopping local writers. Existing files in the previous `asset/{bucket_name}/` layout remain in place without automatic import.
+**Local storage:** `AssetManagement(..., bucket_on=False)` exposes ordinary files at `asset/buckets/{bucket_name}/{object_path}`; for example, `asset/buckets/train/running/v1/training/model.bin`. JSON files retain their original names and can be opened directly. Generation- and checksum-verified downloads are cached at `asset/cache/{bucket_name}/{pipeline_version}/{generation}/{artifact_path}`. Stage files for upload with `get_local_path()`, under `asset/{pipeline_version}/{data_type}/`. Use backend methods for writes to keep versions and checksums consistent. Version and recovery data stay in the private sibling directory `asset/buckets/.aigear-local/`; back it up with the bucket tree after stopping local writers. Existing files in the previous `asset/{bucket_name}/` layout remain in place without automatic import.
 
-`RealGCS` and `LocalGCSMock` have the same constructor and object-operation parameters, defaults, return types, and domain exceptions. Select the backend when creating the client; the calling code for uploads, downloads, JSON, copies, metadata, and lifecycle configuration stays the same. Writes and copies return `ObjectMetadata`; lifecycle reads and updates return `BucketLifecycle`; downloads and deletes return `None`. Generations are opaque decimal strings from the selected store. Local crash recovery restores readable files to the committed version before the next backend operation. Lifecycle eligibility is a shared read-only diagnostic; infrastructure rule synchronization is still handled separately.
+`RealGCS` and `LocalGCSMock` have the same constructor and object-operation parameters, defaults, return types, and domain exceptions. Select the backend when creating the client; the calling code for uploads, downloads, JSON, copies, metadata, and lifecycle configuration stays the same. Writes and copies return `ObjectMetadata`; lifecycle reads and updates return `BucketLifecycle`; downloads and deletes return `None`. Generations are opaque decimal strings from the selected store. Local crash recovery restores readable files to the committed version before the next backend operation. Lifecycle eligibility is a shared read-only diagnostic; infrastructure create/update synchronize lifecycle rules separately from asset operations.
 
 #### 2.1.2 Cloud Build (`cloud_build`)
 
@@ -398,9 +398,89 @@ Commands that load configuration use `AIGEAR_ENV_PATH` when set, otherwise `env.
 4. Run `aigear-infra --create` to provision infrastructure (requires GCP owner-level permissions; recommended to run in Cloud Shell).
 5. Run pipeline steps with `aigear-task workflow --version <version> --step <step_name>`.
 
-Managed execution ownership is currently an internal protocol; existing workflow and scheduler commands do not yet acquire it. The protocol reserves `running/{pipeline_version}/manifest.json` with conditional writes, keeps ownership while waiting for the next VM, and rejects replayed runs and obsolete step attempts. A process must claim its attempt before it can install a writable context; copying run identifiers into environment variables does not create one.
+Workflow commands acquire managed execution ownership. Newly created or updated scheduler jobs carry the training bucket identity, enabling the same protocol across Cloud Function and VM steps; update existing jobs to adopt it. The protocol reserves `running/{pipeline_version}/manifest.json` with conditional writes, keeps ownership while waiting for the next VM, and rejects replayed runs and obsolete step attempts. A process must claim its attempt before it can install a writable context; copying run identifiers into environment variables does not create one.
 
-Internal integrations must commit a step before dispatching its successor, and persist `finalizing` before invoking an idempotent checkpoint-sealing callback. A failed seal or terminal write retains ownership for retry. Recovery requires confirmation that the original execution has stopped, reconciliation of pending writes, and a fresh attempt token; elapsed time does not grant takeover. Managed execution entry points and snapshot registration will be connected in subsequent changes.
+Internal integrations must commit a step before dispatching its successor, and persist `finalizing` before invoking an idempotent checkpoint-sealing callback. A failed seal or terminal write retains ownership for retry. Recovery requires confirmation that the original execution has stopped, reconciliation of pending writes, and a fresh attempt token; elapsed time does not grant takeover. Snapshot registration is explicit; runs without a call to `Assets.register()` do not create snapshots.
+
+Each local `aigear-task workflow` command creates a distinct run. A later command can reuse valid feature files produced by an earlier run; their production identity remains unchanged. Rewriting an upstream step marks dependent results stale before the first object is changed. Unrelated results remain valid. Cloud scheduler steps share one run across VM handoffs.
+
+Use `AssetManagement.upload()` and `copy_blob()` inside a workflow step. Writes outside the executor raise an error directing callers to the workflow entry point. `download()` reads a committed, valid production record and records managed lineage when called inside a workflow. Pending uploads are not visible as valid artifacts. Successful reruns remove outputs the step no longer produces; a previously productive step that returns no output fails rather than silently reusing its historical files. A zero-output management step is committed and deduplicated separately.
+
+A failed step cleans only the output generations it owns. Conflicting external writes and interrupted cleanup retain pending state and ownership for explicit recovery. URI credentials, query parameters, and fragments supplied through the internal input recorder are removed before persistence. Use `Assets.record_input(name, uri=..., version=...)` inside an artifact-producing workflow step to record external inputs. Do not pass credentials in labels or versions.
+
+Use the public facade for snapshots:
+
+```python
+from aigear import Assets
+
+assets = Assets("v1")  # Binds configuration; no bucket IO or run is created.
+checkpoint = assets.register()
+checkpoints = assets.list()
+checkpoint = assets.get(checkpoint.run_id)
+```
+
+`register()` selects all valid committed artifact files from the active workflow context, or from the most recently completed run when invoked outside a workflow. Call it after a producer step has committed, for example from a separate management step. Pending outputs, empty workspaces, invalid lineage and stale or failed artifact steps are rejected. Existing members of the same run are immutable; another call can append newly committed steps while the run is active, retaining its original registration time and directory. Altered or missing old members raise `SnapshotConflict`.
+
+A terminal run seals its explicit checkpoints before releasing ownership. Failed runs retain already registered checkpoints, and a fixed pending registration may finish during finalization. Sealing failure keeps the run occupied for retry. Registering the most recently completed run creates an immediately sealed checkpoint; sealed checkpoints accept identical retries only. Registering does not move running files or apply a retention policy.
+
+`list()` and `get(run_id)` return `SnapshotInfo` and do not repair operations. `list(include_trash=True)` also includes retired snapshots when available. Query results expose only committed members and report pending operation status; their integrity status is unverified until object validation is performed by an operation. Unknown run IDs raise `SnapshotNotFound`. For local storage without configuration, bind explicitly with `Assets("v1", bucket_name="train", bucket_on=False)`.
+
+Retire older checkpoints explicitly with `assets.retire(keep_latest=3, dry_run=True)` to inspect a `RetirementResult`, then call with `dry_run=False` to execute. `keep_latest` must be a positive integer. Selection uses registration time descending, then run ID ascending; active runs remain protected and can make the retained count exceed the requested limit. Running files, trash and preparing snapshots do not consume retention slots. Dry-run performs no mutations and reports pending operations or workspace ownership that block execution.
+
+Retirement copies and verifies the complete destination before deleting fixed source generations, removing the source manifest last. A retry first reconciles a pending migration and then recalculates retention. Both sides of an interrupted move represent one logical snapshot; queries do not repair it. `OperationIncomplete` carries the operation ID, phase, cause and partial `RetirementResult`, including earlier groups that already completed.
+
+After source cleanup, all trash members and the final manifest receive the same fixed UTC `retired_at` as Custom-Time. Metadata retries reuse that time, so an old model entering trash today starts its retention period today. Retirement never changes bucket lifecycle rules or starts a background cleanup service. Legacy bucket configuration with retention disabled skips trash queries and rejects retirement until migrated to the nested configuration with a positive retention period.
+
+Restore a precise retired run with `assets.restore(run_id, target="assets")` or `assets.restore(run_id, target="running")`. Both return `RestoreResult`; repeat a failed operation with the same run ID and target. A different target is rejected while recovery is pending. Source corruption or conflicting destination versions stop the operation. Restoring to assets keeps the original registration time, producer identities and sealed state, so a later retire still sorts by that original time. A complete identical assets destination can be adopted and its remaining trash source cleaned safely.
+
+Restoring to running requires an idle workspace, including the interval between cloud VMs. The operation blocks training and managed reads while it replaces the complete manifest-selected file set. It conditionally removes only previously managed files that are absent from the snapshot; untracked files remain outside the committed artifact set. Producer identities and recorded historical inputs remain intact, while restored object generations and the workspace revision change. Downloads therefore use newly verified generation-specific cache entries. `last_run_id` is cleared and the replay watermark is retained. Once a newer run modifies the workspace, retrying an older completed restore is rejected.
+
+Restored objects do not inherit trash Custom-Time. Both targets use destination-commit-before-source-cleanup, and an interrupted restore retains its fixed source, target and progress for retry. Existing snapshot queries remain read-only.
+
+Publish explicitly after training has committed:
+
+```python
+published = assets.publish(path="models/current", extra_files=["feature/scaler.pkl"])
+restored = assets.rollback(path="models/current")
+```
+
+The default release path is the pipeline version. Publication includes all valid `training/` files, removing that category prefix, and the explicit extra files, retaining their category paths. For example, `training/model.pkl` becomes `model.pkl` and `feature/scaler.pkl` remains `feature/scaler.pkl`. Extra entries must be distinct committed files; directories, URLs, wildcards, unknown files and mapped-name collisions are rejected before writes. With explicit local binding, supply `release_bucket_name` as well as the training bucket name.
+
+Publication holds workspace and release-manifest ownership in that order. It first copies and verifies the entire previous release, including extra files, into the single `backup/{release_path}` group. Only a committed complete backup can be rolled back. The candidate replaces the live files and removes obsolete managed members before committing the release manifest. Repeating an identical file set, content and provenance does not rotate the backup. Changes to extra files count as a new release. Publication does not register an assets checkpoint.
+
+`rollback()` restores the complete backup and leaves it in place; it does not exchange current and backup. Use the same custom path as publication. Missing current members are written with create-only conditions, and conflicting external versions are rejected. If publication fails after a complete backup was committed, rollback can recover that backup without finishing the candidate. A first publication with no backup reports `BackupUnavailable` and retains its pending state for an identical publication retry.
+
+`OperationIncomplete` reports the fixed operation ID, phase, cause and partial `ReleaseInfo`. Retry with the same path and extra selection; source or target changes are not silently adopted. A recovered operation also converges a stopped run already in `finalizing`, preserving its original succeeded/failed outcome. Pending workspace operations prevent a step from committing successfully. Bucket lifecycle rules are not changed by publishing or rollback.
+
+Consumers load the release bucket with `read_release(bucket, release_path, max_attempts=3)` from `aigear.management.release`. It returns a `ReleaseBundle` containing the fixed manifest generation and an immutable mapping of all published member bytes. The helper reads a committed manifest, downloads every member at its recorded generation, checks size/CRC32C, then confirms the manifest again. Pending groups, missing files, checksum failures and concurrent publication receive only bounded retries; no unversioned download or old cached scaler is substituted. Unsupported manifest schemas and permission errors are rejected.
+
+Bind a remote consumer to `AppConfig.aigear().gcp.bucket.release_bucket.bucket_name` with `RealGCS(project_id, release_bucket_name)`. Decode the entire candidate before replacing one current-group reference:
+
+```python
+import pickle
+from aigear.management.release import read_release
+
+class Models:
+    def __init__(self, release_bucket):
+        self.bucket = release_bucket
+        self.current = None
+
+    def reload(self):
+        bundle = read_release(self.bucket, "models/current")
+        candidate = (
+            pickle.loads(bundle.files["model.pkl"]),
+            pickle.loads(bundle.files["feature/scaler.pkl"]),
+        )
+        self.current = candidate
+```
+
+A read or decoder failure leaves the previous `current` group intact; a new instance remains unready while `current` is `None`. Capture `group = models.current` once per request so model and scaler are taken from the same group even during reload. The helper also accepts `LocalGCSMock` for local consumers and tests.
+
+Infrastructure create checks the training bucket lifecycle rule whether the bucket is new or already exists; update synchronizes it and status reports its state. The managed rule is `Delete` with exactly `matchesPrefix=["trash/"]` and `daysSinceCustomTime=trash_retention_days`. An existing rule with that exact shape is replaced in place; unrelated rules are preserved. Duplicate managed rules or other Delete rules whose prefixes can cover `trash/` cause an error. Rules do not use original file creation age.
+
+Lifecycle writes use the metageneration read from the bucket, so a concurrent metadata change is reported rather than overwritten. Separate release buckets receive no deletion rule. When training and release names refer to one physical bucket, creation, update, deletion and status query it once and retain the training rule. Legacy retention `None` skips lifecycle reads/creation and retains the prior bucket-update behavior. Constructing `Assets`, registering, retiring, publishing and restoring do not configure lifecycle rules.
+
+The Python lifecycle client uses Application Default Credentials. The infrastructure operator needs `storage.buckets.get` and `storage.buckets.update`; existing bucket [`roles/storage.admin`](https://docs.cloud.google.com/storage/docs/access-control/iam-roles) bindings already include the required permissions, so no additional role is added. See [Cloud Storage Object Lifecycle Management](https://docs.cloud.google.com/storage/docs/lifecycle) for Custom-Time eligibility and asynchronous rule execution. These rules are applied only when infrastructure commands are explicitly invoked.
 
 ---
 
