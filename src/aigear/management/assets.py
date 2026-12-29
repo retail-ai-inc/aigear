@@ -24,6 +24,7 @@ from aigear.management.manifest import (ArtifactObject, FixedManifest, ObjectExp
 from aigear.management.managed_io import record_input
 
 logger = logging.getLogger(__name__)
+_UNSET = object()
 
 
 def _step_identity(step):
@@ -41,7 +42,7 @@ class SkippedAction:
     keep_latest: int | None = None
     dry_run: bool = False
     status = AssetActionStatus.SKIPPED
-    reason = "local_mode"
+    reason: str = "local_mode"
     release_uri = backup_uri = source_pipeline_version = target_uri = operation_status = operation_id = None
     files: list = field(default_factory=list)
     retained: list = field(default_factory=list)
@@ -270,6 +271,7 @@ class Assets:
         Registration(self, snapshot.run_id, snapshot.location).load(snapshot)
         ownership = self._ownership()
         workspace, generation = ownership.read()
+        self._check_retirement_run(workspace)
         if workspace.reader_tokens:
             raise ExecutionConflict('Workspace has active readers', phase='transfer')
         if workspace.pending_operation:
@@ -347,13 +349,49 @@ class Assets:
         if merge_trash_lifecycle(rules, 1) != rules:
             raise SnapshotConflict("Remove legacy trash deletion before maintenance", phase="lifecycle")
 
-    def retire(self, keep_latest, *, dry_run=False):
+    _keep_latest = None
+    _retirement_run_id = None
+
+    def _check_retirement_run(self, workspace):
+        if self._retirement_run_id is None:
+            return
+        run = workspace.execution
+        if (not run or run.run_id != self._retirement_run_id or run.status != "succeeded"
+                or workspace.pending_operation or workspace.pending_step):
+            raise ExecutionConflict("Workspace changed before automatic retirement", phase="retire")
+
+    def set_keep_latest(self, count):
+        """Override the active run, or this handle for standalone maintenance. None resets."""
+        if count is not None:
+            RetirementResult(keep_latest=count, dry_run=False)
+        context = active_context(required=False)
+        if context is None:
+            self._keep_latest = count
+        else:
+            self._ownership()  # Reject a cross-workspace override.
+            context.keep_latest = count if count is not None else context.configured_keep_latest
+
+    def retire(self, keep_latest=_UNSET, *, dry_run=False):
+        """Move older snapshots to trash. Omission uses the run or bucket policy."""
+        if keep_latest is _UNSET:
+            context = active_context(required=False)
+            if context is not None:
+                self._ownership()
+                keep_latest = context.keep_latest
+            else:
+                keep_latest = self._keep_latest
+                if keep_latest is None and self._settings is not None:
+                    keep_latest = getattr(self._settings.train_bucket, "keep_latest", None)
+            if keep_latest is None:
+                return SkippedAction(self.pipeline_version, dry_run=dry_run, reason="retention_disabled")
+        RetirementResult(keep_latest=keep_latest, dry_run=dry_run)
         if not self.bucket_on:
-            RetirementResult(keep_latest=keep_latest, dry_run=dry_run)
             return self._skip("retire", keep_latest=keep_latest, dry_run=dry_run)
         if dry_run:
             return self._retire(keep_latest, dry_run=dry_run)
         self._check_lifecycle()
+        if self._retirement_run_id is not None:
+            return self._retire(keep_latest)
         return self._with_terminal_recovery(lambda: self._retire(keep_latest, dry_run=dry_run))
 
     def _retire(self, keep_latest, *, dry_run=False):
@@ -373,6 +411,7 @@ class Assets:
                 reason='workspace changed during retirement preview',
             ))
             return result
+        self._check_retirement_run(workspace)
         operation = workspace.pending_operation
         if operation:
             if (not dry_run and active_context(required=False) is None and workspace.execution
@@ -767,6 +806,17 @@ class Assets:
         from .lineage import reference
         reference(self._bucket, self.pipeline_version, snapshot.run_id, create=True)
         self._clear_operation(operation)
+        # Training may register its first sealed snapshot after finalization.
+        source = operation.source.manifest
+        if (self.bucket_on and active_context(required=False) is None and source.execution
+                and source.execution.status == "succeeded" and self._trash_enabled()
+                and source.execution.run_id == snapshot.run_id and not operation.previous_targets):
+            count = self._keep_latest or source.execution.keep_latest
+            if count is None and self._settings is not None:
+                count = getattr(self._settings.train_bucket, "keep_latest", None)
+            if count is not None:
+                from .retention import retire_after_success
+                retire_after_success(self._bucket, source, count)
         return self._info(snapshot).model_copy(update=data)
 
     def _resume_register(self, operation, *, sealing=False):

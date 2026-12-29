@@ -196,6 +196,7 @@ class RunOwnership:
         execution.retry_references = []
         self._write(manifest, generation, "claim")
         context = AssetContext(self, run_id, owner_token, step, attempt, worker)
+        context.keep_latest = execution.keep_latest
         token = _active.set(context)
         try:
             with context.resources:
@@ -257,6 +258,9 @@ class RunOwnership:
         if released.runtime:
             from aigear.management.pipeline_runtime import archive
             archive(self.bucket, released)
+            if succeeded and released.execution.keep_latest is not None:
+                from aigear.management.retention import retire_after_success
+                retire_after_success(self.bucket, released)
         return released
 
     @contextmanager
@@ -306,6 +310,9 @@ class AssetContext:
         self.ownership, self.run_id, self.owner = ownership, run_id, owner
         self.step, self.attempt, self.worker = step, attempt, worker
         self.resources = ExitStack()
+        self.keep_latest = None
+        self.configured_keep_latest = None
+        self.retention_enabled = True
         from aigear.management.lineage import Selection
         self.selection = Selection()
         self.resources.callback(self.selection.close)
@@ -339,6 +346,7 @@ class AssetContext:
         execution.retry_inputs.clear()
         if manifest.pending_step.outputs:
             execution.output_steps.append(self.step)
+        execution.keep_latest = self.keep_latest if self.retention_enabled else None
         execution.committed_steps.append(self.step)
         execution.status, execution.worker_token = "waiting", None
         manifest.pending_step = None

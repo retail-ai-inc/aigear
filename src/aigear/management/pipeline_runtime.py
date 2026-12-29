@@ -630,7 +630,7 @@ class PipelineRuntime:
                         raise ExecutionConflict("Input source changed", phase="resume")
                     execute(step)
 
-                execute_remaining(owner, run, plan.requested_steps, checked_execute)
+                execute_remaining(owner, run, plan.requested_steps, checked_execute, self.config)
             else:
                 owner.finalize(run_id, run.owner_token, run.current_step, run.step_attempt_token,
                                succeeded=outcome == "succeeded", seal=lambda m: seal_run(bucket, m))

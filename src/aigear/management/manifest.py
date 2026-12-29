@@ -144,6 +144,7 @@ class Execution(Contract):
     current_step: Optional[Text] = None
     step_attempt_token: Optional[Text] = None
     training_step: Text = "training"
+    keep_latest: Optional[PositiveInt] = None
     output_steps: List[Text] = Field(default_factory=list)
     expected_steps: List[Text] = Field(default_factory=list)
     committed_steps: List[Text] = Field(default_factory=list)
@@ -153,6 +154,13 @@ class Execution(Contract):
     terminal_status: Optional[Literal["succeeded", "failed"]] = None
     previous_step_name: Optional[Text] = None
     previous_step_attempt_token: Optional[Text] = None
+
+    @model_serializer(mode="wrap")
+    def serialize_execution(self, handler):
+        data = handler(self)
+        if self.keep_latest is None:
+            data.pop("keep_latest", None)
+        return data
 
     @model_validator(mode="after")
     def validate_attempt(self):

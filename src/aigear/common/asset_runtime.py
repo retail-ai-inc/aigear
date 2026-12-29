@@ -76,7 +76,7 @@ def workflow_step(pipeline_version, step_name, config, *, training_step="trainin
             plan = expected_steps
             if plan is None and not cloud:
                 plan = [step_name]
-            with _execute_step(ownership, run_id, owner, step_name, attempt, plan):
+            with _execute_step(ownership, run_id, owner, step_name, attempt, plan, config):
                 yield True
             success = True
         finally:
@@ -87,9 +87,17 @@ def workflow_step(pipeline_version, step_name, config, *, training_step="trainin
         bucket.close()
 
 @contextmanager
-def _execute_step(ownership, run_id, owner, step, attempt, expected_steps):
+def _execute_step(ownership, run_id, owner, step, attempt, expected_steps, config):
     with ownership.claim(run_id, owner, step, attempt, expected_steps=expected_steps) as context:
         try:
+            settings = getattr(getattr(config, "gcp", None), "bucket", None)
+            train = getattr(settings, "train_bucket", None)
+            context.retention_enabled = bool(getattr(settings, "on", False)
+                                             and getattr(train, "trash_retention_days", 30) is not None)
+            if context.retention_enabled:
+                context.configured_keep_latest = getattr(train, "keep_latest", None)
+                if context.keep_latest is None:
+                    context.keep_latest = context.configured_keep_latest
             cleanup_previous_outputs(context)
             yield
             commit_step(context)
@@ -117,13 +125,13 @@ def run_local_pipeline(pipeline_version, config, steps, execute, *, training_ste
         run = acquire_local(ownership, steps, expected_steps or steps, scope, fingerprint, key, replayable_steps, training_step, versions)
         if isinstance(run, str):
             return run
-        execute_remaining(ownership, run, steps, execute)
+        execute_remaining(ownership, run, steps, execute, config)
         return "succeeded"
     finally:
         bucket.close()
 
 
-def execute_remaining(ownership, run, steps, execute):
+def execute_remaining(ownership, run, steps, execute, config):
     for step in steps[len(run.committed_steps):]:
         attempt = ownership.prepare_step(run.run_id, run.owner_token, step)
         from .lifecycle_log import safe_event
@@ -137,7 +145,7 @@ def execute_remaining(ownership, run, steps, execute):
         returned = False
         try:
             with _execute_step(ownership, run.run_id, run.owner_token, step,
-                               attempt.step_attempt_token, run.expected_steps):
+                               attempt.step_attempt_token, run.expected_steps, config):
                 started = time.monotonic()
                 safe_event("pipeline_step_started", ctx)
                 execute(step)
