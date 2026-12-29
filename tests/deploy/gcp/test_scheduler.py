@@ -3,24 +3,38 @@ from datetime import datetime, timezone
 import pytest
 from unittest.mock import patch
 
-from aigear.deploy.gcp.scheduler import Scheduler, _build_step_message, _managed_run_messages
+from aigear.deploy.gcp.scheduler import Scheduler, _build_step_message, _build_messages
 
 
-def test_managed_envelope_adds_per_delivery_identity_without_modifying_job():
-    messages = [{"pipeline_version": "v1", "step_name": "train"}, {"pipeline_version": "v1"}]
-    managed = _managed_run_messages(messages, train_bucket="train", run_id="run-a",
-                                    run_started_at=datetime(2026, 11, 9, tzinfo=timezone.utc))
-    assert [task["step_name"] for task in managed] == ["train", "model_service"]
-    assert all(task["train_bucket"] == "train" and task["run_id"] == "run-a" for task in managed)
-    assert all(task["run_started_at_utc"] == "2026-11-09T00:00:00+00:00" for task in managed)
-    assert "run_id" not in messages[0]
-
-
-@pytest.mark.parametrize("capability", ["owner_token", "step_attempt_token", "asset_context"])
-def test_scheduler_cannot_supply_worker_capabilities(capability):
-    with pytest.raises(ValueError):
-        _managed_run_messages([{capability: "forged"}], train_bucket="train", run_id="run-a",
-                              run_started_at=datetime(2026, 11, 9, tzinfo=timezone.utc))
+@pytest.mark.parametrize("scope,steps", [("full", ["fetch", "fit", "model_service"]), ("single", ["fit"])])
+def test_scheduler_wire(scope, steps):
+    from types import SimpleNamespace as NS
+    from aigear.deploy.gcp import scheduler as module
+    cfg = {name: {"pipeline_step": "mod.task", "resources": {"vm_name": "job"}} for name in ["fetch", "fit"]}
+    cfg["model_service"] = {"release": True, "model_class_path": "pkg.mod.Model", "resources": {"vm_name": "svc"}}
+    cfg["runtime"] = {"training_step": "fit"}
+    buckets = NS(train_bucket=NS(bucket_name="bucket"), release_bucket=NS(bucket_name="published"))
+    gcp = NS(kubernetes=NS(cluster_name="test"), location="zone", bucket=buckets)
+    with patch.object(module.AigearConfig, "get_config", return_value=NS(gcp=gcp)), patch.object(
+        module.PipelinesConfig, "get_version_config", return_value=cfg
+    ), patch.object(module.AppConfig, "project_name", return_value="test"), patch.object(
+        module, "get_image_path", return_value="image:latest"
+    ):
+        tasks = _build_messages("v1", steps, scope=scope)
+        assert [task["step_name"] for task in tasks] == steps
+        for task in tasks:
+            assert task.get("release_bucket") == ("published" if task["step_name"] == "model_service" else None)
+            assert task["scope"] == scope and task["expected_steps"] == ["fetch", "fit"]
+            assert task["training_step"] == "fit" and task["train_bucket"] == "bucket"
+            assert not set(task) & {"runtime_v2", "run_id", "owner_token", "step_attempt_token"}
+        import os
+        import subprocess
+        from pathlib import Path
+        suite = Path(__file__).parents[2] / "infrastructure/gcp/asset_protocol.test.mjs"
+        subprocess.run(["node", "--test", "--test-name-pattern=generated scheduler payload", str(suite)],
+                       env={**os.environ, "AIGEAR_TEST_QUEUE": json.dumps(tasks)}, check=True)
+        cfg["model_service"]["release"] = False
+        assert len(_build_messages("v1", ["fit", "model_service"])) == 1
 
 
 def _make_scheduler(**kwargs):

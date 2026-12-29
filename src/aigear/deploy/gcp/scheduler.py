@@ -11,27 +11,6 @@ from aigear.common.logger import Logging
 logger = Logging(log_name=__name__).console_logging()
 
 
-def _managed_run_messages(messages, *, train_bucket, run_id, run_started_at):
-    """Internal scheduler→function envelope builder; PR-05 enables its caller.
-
-    Run identity is assigned per scheduler delivery, never baked into a recurring
-    job. Owner/attempt capabilities are assigned only by the manifest CAS.
-    """
-    from aigear.management.asset_paths import identifier, utc_datetime
-
-    identifier(run_id)
-    started = utc_datetime(run_started_at).isoformat()
-    if not train_bucket:
-        raise ValueError("Managed tasks require a training bucket")
-    result = []
-    for message in messages:
-        if any(key in message for key in ("owner_token", "step_attempt_token", "asset_context")):
-            raise ValueError("Scheduler tasks cannot supply execution capabilities")
-        result.append({**message, "run_id": run_id, "run_started_at_utc": started,
-                       "train_bucket": train_bucket, "step_name": message.get("step_name") or "model_service"})
-    return result
-
-
 class Scheduler:
     """Wraps gcloud scheduler jobs commands; each instance represents one Cloud Scheduler job."""
 
@@ -262,7 +241,7 @@ def _build_step_message(
         message["project_name"] = project_name
 
     # step_name is used by the VM to run: aigear-task workflow --step <step_name>
-    # Only set for workflow steps (not model_service)
+    # Native deployment also needs an explicit step identity.
     if step_name:
         message["step_name"] = step_name
 
@@ -303,6 +282,7 @@ def _build_messages(
     pipeline_version: str,
     step_names: list[str],
     env: str = ENV_STAGING,
+    *, scope: str = "full",
 ) -> list[dict]:
     """Build the list of Pub/Sub message bodies for each pipeline step (used by create/update)."""
     aigear_config = AigearConfig.get_config()
@@ -320,7 +300,12 @@ def _build_messages(
     ms_config = pipeline_config.get("model_service", {})
     project_name = AppConfig.project_name()
 
-    invalid = [s for s in step_names if s not in pipeline_config]
+    if scope not in ("single", "full") or (scope == "single" and len(step_names) != 1):
+        raise ValueError("Single scope requires exactly one step")
+    if len(set(step_names)) != len(step_names):
+        raise ValueError("Duplicate scheduler step")
+    expected = [name for name, spec in pipeline_config.items() if isinstance(spec, dict) and spec.get("pipeline_step")]
+    invalid = [s for s in step_names if s not in expected and s != "model_service"]
     if invalid:
         valid = [k for k in pipeline_config if not k.startswith("venv_") and k != "scheduler"]
         raise ValueError(
@@ -328,6 +313,11 @@ def _build_messages(
             f"Valid steps: {','.join(valid)}"
         )
 
+    runtime = pipeline_config.get("runtime", {})
+    sources = {}
+    if runtime.get("input_version") and runtime.get("input_resolver"):
+        from aigear.common.loading_module import LoadModule
+        sources = LoadModule(runtime["input_resolver"]).load_module()(runtime["input_version"])
     messages = []
     for step_name in step_names:
         step_config      = pipeline_config.get(step_name, {})
@@ -343,7 +333,6 @@ def _build_messages(
         step_docker_image = ms_image if is_model_service else pl_image
         step_venv = venv_ms if is_model_service else venv_pl
         step_env = env if is_model_service else None
-        resolved_step_name = None if is_model_service else step_name
 
         message = _build_step_message(
             step_config=step_config,
@@ -354,21 +343,27 @@ def _build_messages(
             project_name=project_name,
             venv=step_venv,
             env=step_env,
-            step_name=resolved_step_name,
+            step_name=step_name,
         )
         message["train_bucket"] = aigear_config.gcp.bucket.train_bucket.bucket_name
-        runtime = pipeline_config.get("runtime", {})
-        if "training_step" in runtime:
-            message["training_step"] = runtime["training_step"]
-        if runtime.get("enabled"):
-            message["runtime_v2"] = True
-            if runtime.get("input_version"):
-                message["input_version"] = runtime["input_version"]
-            if runtime.get("images", {}).get(step_name):
-                message["docker_image"] = runtime["images"][step_name]
-            message["expected_steps"] = [name for name, spec in pipeline_config.items()
-                                         if isinstance(spec, dict) and spec.get("pipeline_step")]
+        if is_model_service:
+            message["release_bucket"] = aigear_config.gcp.bucket.release_bucket.bucket_name
+        if sources:
+            message["input_sources"] = sources
+        if step_config.get("external_inputs"):
+            message["external_inputs"] = step_config["external_inputs"]
+        message.update(scope=scope, expected_steps=expected, training_step=runtime.get("training_step", "training"))
+        if runtime.get("input_version"):
+            message["input_version"] = runtime["input_version"]
+        if runtime.get("images", {}).get(step_name):
+            message["docker_image"] = runtime["images"][step_name]
         messages.append(message)
+    if not messages:
+        raise ValueError("Scheduler queue is empty")
+    import re
+    fixed = all(re.fullmatch(r".+@sha256:[a-f0-9]{64}", item["docker_image"]) and item.get("input_version")
+                for item in messages)
+    logger.info("Scheduler has image digests and an input version: %s", fixed)
     return messages
 
 
@@ -376,9 +371,10 @@ def create_scheduler(
     pipeline_version: str,
     step_names: list[str],
     env: str = ENV_STAGING,
+    *, scope: str = "full",
 ):
     """Create a Cloud Scheduler job; skips if a job with the same name already exists."""
-    messages = _build_messages(pipeline_version, step_names, env)
+    messages = _build_messages(pipeline_version, step_names, env, scope=scope)
     scheduler = _make_scheduler(pipeline_version, messages)
     exists, state = scheduler.describe()
     if exists:
@@ -391,9 +387,10 @@ def update_scheduler(
     pipeline_version: str,
     step_names: list[str],
     env: str = ENV_STAGING,
+    *, scope: str = "full",
 ):
     """Update an existing Cloud Scheduler job (schedule and message body)."""
-    messages = _build_messages(pipeline_version, step_names, env)
+    messages = _build_messages(pipeline_version, step_names, env, scope=scope)
     scheduler = _make_scheduler(pipeline_version, messages)
     scheduler.update()
 
