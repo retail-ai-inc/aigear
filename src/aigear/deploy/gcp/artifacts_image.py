@@ -1,13 +1,23 @@
 import re
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 from aigear.common import run_sh, run_sh_stream
 from aigear.common.config import AigearConfig, AppConfig
 from aigear.common.constant import VENV_BASE_DIR
 from aigear.common.image import get_image_path
 from aigear.common.logger import Logging
+from aigear.workspace import validate_workspace
 
 logger = Logging(log_name=__name__).console_logging()
+
+
+@dataclass
+class ImageCreationResult:
+    image_path: str = ""
+    created: bool = False
+    pushed: Optional[bool] = None
 
 
 class LocalImage:
@@ -140,9 +150,11 @@ class RegistryImage:
 
 
 
-def _validate_dockerfile_venvs(dockerfile_path: str, is_service: bool) -> None:
+def _validate_dockerfile_venvs(
+    dockerfile_path: str, is_service: bool, build_context: str = "."
+) -> None:
     """
-    Two-stage validation before building a Docker image.
+    Check the standard uv build context and configured virtual environments.
 
     Stage 1 — Base directory:
         Checks that VENV_BASE in the Dockerfile matches VENV_BASE_DIR in
@@ -158,6 +170,13 @@ def _validate_dockerfile_venvs(dockerfile_path: str, is_service: bool) -> None:
     Raises ValueError on the first stage that fails.
     """
     content = Path(dockerfile_path).read_text(encoding="utf-8")
+
+    if re.search(r"--project(?:=|\s+)/uv_env\b", content):
+        validate_workspace(
+            Path(build_context) / "uv_env",
+            dockerfile=content,
+            role="ms" if is_service else "pl",
+        )
 
     # Stage 1: base directory must match constant.py
     expected_base_line = f"VENV_BASE={VENV_BASE_DIR}"
@@ -205,26 +224,33 @@ def create_artifacts_image(
     is_service=False,
     is_build=True,
     is_push=False,
+    result: Optional[ImageCreationResult] = None,
 ) -> bool:
-    """Returns True if the requested operations succeeded, False otherwise."""
+    """Return overall success and optionally record per-stage outcomes in result."""
+    if result is None:
+        result = ImageCreationResult()
     log_tag = "model service" if is_service else "pipeline"
     aigear_config = AigearConfig.get_config()
     image_path = get_image_path(is_service=is_service)
+    result.image_path = image_path
     local = LocalImage(image_path)
     registry = RegistryImage(image_path)
 
     if is_build:
         if dockerfile_path:
-            _validate_dockerfile_venvs(dockerfile_path, is_service)
-        if not local.build(
+            _validate_dockerfile_venvs(dockerfile_path, is_service, build_context)
+        result.created = local.build(
             dockerfile_path=dockerfile_path, build_context=build_context
-        ):
+        )
+        if not result.created:
             return False
         logger.info(f"The {log_tag} image has been created.")
 
     if is_push:
+        result.pushed = False
         registry.configure_auth(aigear_config.gcp.location)
-        if not registry.push():
+        result.pushed = registry.push()
+        if not result.pushed:
             return False
         logger.info(f"The {log_tag} image has been pushed.")
     return True

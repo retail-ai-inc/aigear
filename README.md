@@ -2,7 +2,7 @@
 
 # Cloud-Native ML Deployment & Automation Framework
 
-[**Installation**](#installation) · [**Quick Start**](#quick-start) · [**Tutorial**](docs/tutorial.md) · [**CLI Reference**](docs/cli-reference.md) · [**Configuration Guide**](docs/route-guide.md) · [**Cost Estimation**](docs/cost-estimation.md)
+[**Installation**](#installation) · [**Quick Start**](#quick-start) · [**Documentation**](docs/README.md) · [**Tutorial**](docs/tutorial.md) · [**Architecture**](docs/architecture.md) · [**CLI Reference**](docs/cli-reference.md) · [**Configuration Guide**](docs/configuration.md)
 
 </div>
 
@@ -16,7 +16,7 @@ Aigear is a Python package that closes the gap between model development and pro
 
 ### Prerequisites
 
-Aigear provisions GCP resources and manages Kubernetes deployments. The following CLI tools must be installed and authenticated before use:
+For the [local tutorial](docs/tutorial.md), use Python 3.12, uv and Docker Compose with BuildKit. The cloud quick start below also requires the following tools.
 
 - **[gcloud CLI](https://cloud.google.com/sdk/docs/install)** — required for all GCP operations (infrastructure, Cloud Scheduler, Artifact Registry, etc.)
   ```bash
@@ -36,8 +36,14 @@ pip install -U aigear
 
 ### 1. Initialize a project
 
+Install [uv](https://docs.astral.sh/uv/) on your PATH (the images use 0.13.6).
+A stable CLI pins its own package version in a new project and generates
+`uv_env/uv.lock` for both images. See [package compatibility](docs/dependency-management.md#choose-an-aigear-source)
+for older releases and development builds.
+
 ```bash
 aigear-init --name my_ml_service --pipeline_versions v1,v2
+cd my_ml_service
 ```
 
 This creates the following project structure:
@@ -63,11 +69,14 @@ my_ml_service/
 ├── Dockerfile.pl               # Pipeline container
 ├── Dockerfile.pl.dockerignore
 ├── docker-compose-pl.yml
-├── requirements_pl.txt
 ├── Dockerfile.ms               # Model service container
 ├── Dockerfile.ms.dockerignore
 ├── docker-compose-ms.yml
-├── requirements_ms.txt
+├── uv_env/
+│   ├── pyproject.toml          # Shared packages
+│   ├── pl/pyproject.toml       # Training
+│   ├── ms/pyproject.toml       # Serving
+│   └── uv.lock
 ├── env.sample.json
 └── README.md
 ```
@@ -76,7 +85,7 @@ my_ml_service/
 
 ### 2. Configure `env.json`
 
-Copy `env.sample.json` to `env.json` and fill in your GCP project, bucket, service accounts, etc. See the [configuration guide](docs/route-guide.md).
+Copy `env.sample.json` to `env.json` and fill in your GCP project, bucket names and service account. See the [configuration guide](docs/configuration.md).
 
 ### 3. Create infrastructure
 
@@ -100,24 +109,37 @@ Auto-generates a Pydantic model from your `env.json`. This gives you full type h
 
 ### 5. Implement your pipeline
 
-Fill in the generated scaffold with your own code:
+Implement each stage under `src/pipelines/v1/` (e.g., `fetch_data/`, `preprocessing/`, `training/`, `model_service/`).
+The generated sample includes both versions. Both Compose files select `v1`,
+the first version. Adjust the import paths in `env.json` if you use different
+entry points. For local workflow storage set `aigear.gcp.bucket.on` to `false`.
 
-- **Pipeline steps** — implement each stage under `src/pipelines/v1/` (e.g., `fetch_data/`, `preprocessing/`, `training/`, `model_service/`).
-- **Dockerfiles** — edit `Dockerfile.pl` (training pipeline) and `Dockerfile.ms` (model service) to install your dependencies. The generated files include working templates you can build on.
-- **Dependencies** — add your Python packages to `requirements_pl.txt` and/or `requirements_ms.txt`.
+Add packages to the shared workspace or a single member. For example:
+
+```bash
+uv add --project uv_env numpy scikit-learn --no-sync
+uv add --project uv_env --package aigear-pl optuna --no-sync
+uv lock --project uv_env --check
+```
+
+Commit the TOML changes and lock together. See [Dependency management](docs/dependency-management.md)
+for serving packages, custom environments and upgrades.
 
 ### 6. Build Docker images
 
 ```bash
 # Build both pipeline and model service images
-aigear-image --create
+aigear-image --create --all
 
 # Build and push to Artifact Registry in one step
-aigear-image --create --push
+aigear-image --create --push --all
 
 # Push a previously built image without rebuilding
-aigear-image --push
+gcloud auth configure-docker REGION-docker.pkg.dev
+docker push REGION-docker.pkg.dev/PROJECT/REPOSITORY/IMAGE:TAG
 ```
+
+To build one image, specify `--dockerfile_path Dockerfile.pl` or `--dockerfile_path Dockerfile.ms`. The current CLI requires an action with `--push`; standalone `aigear-image --push` is not supported. `--create` requires `--dockerfile_path` or `--all`; omitting both exits with code **2** before building.
 
 ### 7. Schedule pipeline steps
 
@@ -138,6 +160,31 @@ aigear-scheduler --status --version v1
 
 > See `aigear-scheduler --help` or the [CLI Reference](docs/cli-reference.md#aigear-scheduler) for all available commands.
 
+### Use the pipeline's storage settings
+
+```python
+from aigear import AssetManager, AssetType
+
+with AssetManager.from_config("v1") as assets:
+    models = assets.switch(AssetType.TRAINING)
+    print(models.list_files())
+```
+
+The factory uses the runtime's project and training bucket. Set
+`aigear.gcp.bucket.on` in `env.json` to `false` for local storage or `true`
+for GCS. Both modes require `train_bucket.bucket_name`. Mount the entire
+`asset/` directory across containers, including its hidden SQLite metadata.
+See [asset management](docs/asset-management.md) for snapshots, historical
+inputs and migration from earlier versions.
+
+### Publish a verified release
+
+Preview a sealed run with `aigear-assets register-to-release-gcs --version v1 --asset-id RUN_ID --dry-run --json`.
+Review the source generations, removed files and backup impact before passing the
+same selection and `--expected-plan-id` to the publishing job. Local mode returns
+`skipped`. See [model release](docs/asset-management.md#model-release) for
+file selection, loading and rollback.
+
 ---
 
 > For a complete end-to-end walkthrough — from writing pipeline code and building images to deploying a gRPC model service on Kubernetes — see the **[Tutorial](docs/tutorial.md)**.
@@ -156,6 +203,10 @@ aigear-scheduler --status --version v1
 ---
 
 ## Architecture
+
+Follow a run from local training to a scheduled GKE deployment in the
+[architecture guide](docs/architecture.md). It explains how Aigear tracks
+step completion, publishes a model and verifies which release a Pod loads.
 
 ![Aigear Architecture](docs/images/architecture.png)
 
@@ -197,6 +248,7 @@ See the full [CLI Reference](docs/cli-reference.md) for all commands and argumen
 | `aigear-model` | Generate YAML and manage the full lifecycle of a gRPC model service (deploy, update, delete, status) |
 | `aigear-env-schema` | Generate, delete, or show the Pydantic schema derived from `env.json` |
 | `aigear-kms-env` | Encrypt or decrypt `env.json` using Cloud KMS |
+| `aigear-logs` | Discover pipeline runs and inspect step outcomes and failure details |
 
 ---
 
@@ -204,13 +256,14 @@ See the full [CLI Reference](docs/cli-reference.md) for all commands and argumen
 
 **Currently supported:**
 - **Cloud:** Google Cloud Platform (GCS, Pub/Sub, Cloud Scheduler, Cloud Functions, Compute Engine, Kubernetes Engine, Artifact Registry)
-- **Notifications:** Slack
 - **Compute:** Ephemeral VMs(self-terminating after each job)
 
 **Known limitations:**
 - Some commands only support creation — update operations are not yet available for all resources
 - Resource management is incomplete — version tracking and lifecycle management are missing
 - Pipeline orchestration is step-based only — no DAG/dependency analysis yet
+- Slack configuration is reserved; built-in Slack notification delivery is not implemented
+- Existing Cloud Function source is not redeployed by `aigear-infra --create` or `--update`; see the [redeployment procedure](docs/troubleshooting-logs.md#redeploy-existing-cloud-function-source)
 
 **Planned:**
 - Improve functionality
@@ -220,7 +273,23 @@ See the full [CLI Reference](docs/cli-reference.md) for all commands and argumen
 
 ## Contributing & Contact
 
-Contributions, issues, and PRs are welcome. Share internal use-cases to help evolve common conventions. For questions or feature requests, open an issue in the repository or contact the maintainers.
+For bug reports, include the Aigear version, reproduction steps and
+sanitized error messages. Remove credentials and private project data.
+
+To run the [CI suite](.github/workflows/test.yml) from a checkout, use
+Python 3.12, Node.js 24 and Bash.
+
+```sh
+python -m pip install -e ".[common,dev]"
+python -m pytest tests/ -v
+```
+
+The default suite uses simulated GCS transport. The [live GCS test](tests/db/test_live_gcs_assets.py)
+creates and deletes objects. Set `AIGEAR_TEST_GCS_BUCKET` only for an authorized
+test bucket with application credentials. The [Docker integration test](tests/test_workspace_docker.py)
+requires Docker, uv and `AIGEAR_TEST_WHEEL` pointing to a locally built package.
+
+Tests use an isolated session directory under `.pytest_cache/tmp/`, cleaned up after the run, so they do not depend on access to a shared system temporary directory. An explicit `--basetemp` overrides this default. Tracebacks are concise by default; use `--tb=long` for full details.
 
 - **Issues**: [GitHub Issues](https://github.com/retail-ai-inc/aigear/issues)
 - **Discussions**: [GitHub Discussions](https://github.com/retail-ai-inc/aigear/discussions)

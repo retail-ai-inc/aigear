@@ -12,11 +12,27 @@ spec:
       labels:
         app: ${service_name}
     spec:
+      terminationGracePeriodSeconds: ${termination_grace}
       containers:
       - name: ${service_name}
         image: ${service_image}
         imagePullPolicy: ${image_pull_policy}
         ${grpc_command}
+        lifecycle:
+          preStop:
+            sleep:
+              seconds: ${drain_seconds}
+        startupProbe:
+          ${startup_check}
+          periodSeconds: 5
+          timeoutSeconds: 15
+          failureThreshold: 24
+        readinessProbe:
+          grpc:
+            port: ${probe_port}
+          periodSeconds: 3
+          timeoutSeconds: 3
+          failureThreshold: 2
         ports:
         - containerPort: ${service_ports}${asset_volume_mount}${asset_volume}
 ---
@@ -26,7 +42,7 @@ kind: Service
 metadata:
   name: ${service_name}
 spec:
-  type: LoadBalancer
+  type: ${service_type}
   ports:
     - port: ${port}
       targetPort: ${service_ports}

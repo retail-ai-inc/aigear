@@ -18,6 +18,12 @@ env.sample.json
 src/pipelines/**/model_service/
 src/pipelines/**/model_service_modules/
 Dockerfile.ms
-requirements_ms.txt
 docker-compose-ms.yml
 Dockerfile.ms.dockerignore
+
+.git
+**/__pycache__
+**/.venv
+**/.pytest_cache
+**/.uv-cache
+**/*.pyc

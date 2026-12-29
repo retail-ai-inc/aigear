@@ -1,46 +1,46 @@
 #!/usr/bin/env bash
-#
-# aigear pre-commit hook
-# Blocks commit if env.json is newer than its encrypted .bin file under kms/.
-# This ensures the encrypted config is always up-to-date in the repository.
+# Keep plaintext out of Git, including force-added files deleted after staging.
+set -eu
 
-ENV_FILE="env.json"
-KMS_DIR="kms"
-
-if [ ! -f "$ENV_FILE" ]; then
-    exit 0
-fi
-
-BIN_FILES=$(find "$KMS_DIR" -name "*.bin" 2>/dev/null)
-
-if [ -z "$BIN_FILES" ]; then
-    echo ""
-    echo "  [aigear] WARNING: env.json exists but no encrypted file found under kms/."
-    echo "  Run: aigear-kms-env --encrypt --environment <staging|production>"
-    echo ""
+tracked=$(git ls-files --cached -- env.json)
+if [ -n "$tracked" ]; then
+    echo "[aigear] Remove env.json from the Git index with git rm --cached -- env.json." >&2
     exit 1
 fi
 
-STALE=0
-for BIN_FILE in $BIN_FILES; do
-    if [ "$ENV_FILE" -nt "$BIN_FILE" ]; then
-        if [ "$STALE" -eq 0 ]; then
-            echo ""
-            echo "  [aigear] env.json was modified after the last encryption."
-            echo "  Stale file(s):"
-            STALE=1
-        fi
-        echo "    $BIN_FILE"
-    fi
-done
+[ -f env.json ] || exit 0
 
-if [ "$STALE" -eq 1 ]; then
-    echo ""
-    echo "  Re-encrypt before committing(exp):"
-    echo "    aigear-kms-env --encrypt --environment staging"
-    echo "    git add kms/staging/staging-env.bin"
-    echo ""
-    exit 1
+if command -v python >/dev/null 2>&1; then
+    interpreter=python
+else
+    interpreter=python3
 fi
 
-exit 0
+# Parse JSON without sourcing project code or printing configuration values.
+exec "$interpreter" -I - <<'PY'
+import json
+from pathlib import Path
+
+source = Path("env.json")
+try:
+    config = json.loads(source.read_text(encoding="utf-8"))
+    enabled = config["aigear"]["gcp"]["kms"]["on"]
+    if not isinstance(enabled, bool):
+        raise ValueError
+    if not enabled:
+        raise SystemExit(0)
+    environment = config["environment"]
+    if environment not in ("staging", "production"):
+        raise ValueError
+except (OSError, ValueError, KeyError, TypeError):
+    raise SystemExit("[aigear] Check env.json, aigear.gcp.kms.on and environment.")
+
+ciphertext = Path("kms") / environment / f"{environment}-env.bin"
+if (not ciphertext.is_file() or not ciphertext.stat().st_size
+        or source.stat().st_mtime_ns > ciphertext.stat().st_mtime_ns):
+    raise SystemExit(
+        "[aigear] Missing or stale ciphertext. Run\n"
+        f"  aigear-kms-env --encrypt --environment {environment}\n"
+        f"  git add {ciphertext.as_posix()}"
+    )
+PY

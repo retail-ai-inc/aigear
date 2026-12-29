@@ -1,0 +1,109 @@
+{
+  "tasks": [
+    {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "scope": "full",
+      "step_name": "fetch_data",
+      "expected_steps": [
+        "fetch_data",
+        "preprocessing",
+        "training"
+      ],
+      "training_step": "training",
+      "docker_image": "test/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "input_version": "snapshot-42",
+      "vm_name": "worker"
+    },
+    {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "scope": "full",
+      "step_name": "preprocessing",
+      "expected_steps": [
+        "fetch_data",
+        "preprocessing",
+        "training"
+      ],
+      "training_step": "training",
+      "docker_image": "test/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "input_version": "snapshot-42",
+      "vm_name": "worker"
+    },
+    {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "scope": "full",
+      "step_name": "training",
+      "expected_steps": [
+        "fetch_data",
+        "preprocessing",
+        "training"
+      ],
+      "training_step": "training",
+      "docker_image": "test/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "input_version": "snapshot-42",
+      "vm_name": "worker"
+    },
+    {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "scope": "full",
+      "step_name": "model_service",
+      "expected_steps": [
+        "fetch_data",
+        "preprocessing",
+        "training"
+      ],
+      "training_step": "training",
+      "docker_image": "test/image@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "input_version": "snapshot-42",
+      "vm_name": "worker",
+      "model_class_path": "pkg.mod.Model",
+      "gke_cluster": "cluster",
+      "gke_zone": "region"
+    }
+  ],
+  "success": {
+    "done": true,
+    "asset_context": {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "run_id": "run-a",
+      "step_name": "model_service",
+      "owner_token": "test-owner",
+      "step_attempt_token": "test-attempt",
+      "run_started_at_utc": "2026-01-01T00:00:00.000Z"
+    },
+    "next_tasks": []
+  },
+  "failure": {
+    "error": "test",
+    "asset_context": {
+      "pipeline_version": "v1",
+      "train_bucket": "test-bucket",
+      "run_id": "run-a",
+      "step_name": "model_service",
+      "owner_token": "test-owner",
+      "step_attempt_token": "test-attempt",
+      "run_started_at_utc": "2026-01-01T00:00:00.000Z"
+    },
+    "failure_stage": "deploy"
+  },
+  "worker": {
+    "env": {
+      "AIGEAR_PIPELINE_VERSION": "v1",
+      "AIGEAR_TRAIN_BUCKET": "test-bucket",
+      "AIGEAR_RUN_ID": "run-a",
+      "AIGEAR_STEP_NAME": "model_service",
+      "AIGEAR_OWNER_TOKEN": "test-owner",
+      "AIGEAR_STEP_ATTEMPT_TOKEN": "test-attempt",
+      "AIGEAR_RUN_STARTED_AT_UTC": "2026-01-01T00:00:00.000Z",
+      "AIGEAR_INPUT_VERSION": "snapshot-42"
+    },
+    "exit_codes": [
+      0,
+      1
+    ]
+  }
+}
