@@ -77,7 +77,7 @@ retention_days = bucket.train_bucket.trash_retention_days
 | `keyring_name` | `string` | KMS keyring name | `my-pipeline-keyring` |
 | `key_name` | `string` | KMS encryption key name | `my-pipeline-key` |
 
-> Used to encrypt and decrypt `env.json`. The pre-commit hook installed by `aigear-init` enforces that `env.json` is encrypted before committing.
+> Used to encrypt and decrypt `env.json`. The generated Git hook blocks plaintext in the index and checks the selected environment's ciphertext when `aigear.gcp.kms.on` is enabled.
 
 #### 2.1.4 Pre-built VM Image (`pre_vm_image`)
 
@@ -519,7 +519,7 @@ Framework validation runs `python -m pytest tests/ -q` on Python 3.12 with Node 
 > [!WARNING]
 > Observe the following conventions to keep the project secure:
 
-- **`env.json` encryption**: Encrypt `env.json` with Cloud KMS using `aigear-kms-env --encrypt` before committing. The generated `.gitignore` excludes plaintext `env.json`. The pre-commit hook checks ciphertext existence and modification times; it does not inspect staged files and cannot prevent force-added plaintext from being committed. To decrypt on a new machine: `aigear-kms-env --decrypt --project-id ID --location LOC --keyring NAME --key NAME`.
+- **`env.json` encryption** — The generated hook rejects an indexed `env.json`. With KMS enabled, it checks the ciphertext for the top-level `environment` against the local configuration's modification time. For staging, run `aigear-kms-env --encrypt --environment staging` and stage `kms/staging/staging-env.bin`. On a new machine, run `aigear-kms-env --decrypt --environment staging --project-id ID --location LOC --keyring NAME --key NAME`.
 - **Permission separation**: Infrastructure creation (`aigear-infra`) requires owner-level GCP permissions and should be run in Cloud Shell. Day-to-day pipeline commands require only developer-level permissions.
 - **Environment isolation**: Keep separate `env.json` files for production and staging; never share them across environments.
 - **Restart after changes**: After modifying `env.json`, restart the application or container to load the updated configuration.

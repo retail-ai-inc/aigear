@@ -51,7 +51,7 @@ commands default to the first. Names accept ASCII letters, digits, underscores
 and hyphens with no leading hyphen. When adding directories to an existing
 project, edit the existing configuration yourself.
 
-> **Git pre-commit hook**: `aigear-init` installs a pre-commit hook in the new project's `.git/hooks/` directory. It blocks commits when `env.json` exists but no ciphertext is present under `kms/`, or when any ciphertext is older than `env.json`. It does not inspect staged files. The generated `.gitignore` excludes `env.json`; do not force-add plaintext configuration.
+> **Git pre-commit hook** — `aigear-init` installs a hook in `.git/hooks/` and preserves existing hooks. It rejects `env.json` in the Git index even if the file was force-added. When a local `env.json` exists, the hook uses Python to read `aigear.gcp.kms.on`. If enabled, it requires a nonempty `kms/<environment>/<environment>-env.bin` at least as recent as `env.json`. Stage the encrypted file after generation.
 
 ---
 

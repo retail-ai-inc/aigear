@@ -3,7 +3,8 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.pl
-#    image: pl_test:latest
+    image: "${AIGEAR_PL_IMAGE:-${COMPOSE_PROJECT_NAME}-pipeline_training}"
+    pull_policy: never
     working_dir: /pl
     command: ["/opt/venv/pl/bin/aigear-task", "workflow", "--version", "pipeline_version_1"]
     volumes:
