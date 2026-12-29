@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import logging
 import os
 import sys
@@ -103,8 +105,11 @@ class Logging:
         if cloud_enabled and self._client is None:
             from google.cloud import logging as gcp_logging
 
-            self._client = gcp_logging.Client(project=project_id)
-            self._cloud_logger = self._client.logger(self.log_name)
+            try:
+                self._client = gcp_logging.Client(project=project_id)
+                self._cloud_logger = self._client.logger(self.log_name)
+            except Exception:
+                return logger
 
         if getattr(logger, "_cloud_patched", False):
             return logger
@@ -122,7 +127,10 @@ class Logging:
                     return
                 payload = self._merge_payload(msg, extra, severity)
                 payload.pop("severity", None)
-                self._cloud_logger.log_struct(payload, severity=severity)
+                try:
+                    self._cloud_logger.log_struct(payload, severity=severity)
+                except Exception:
+                    pass
 
             return method
 

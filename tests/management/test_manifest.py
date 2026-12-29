@@ -32,6 +32,9 @@ def step(path="training/model.pkl", revision="training_B"):
 def workspace(**changes):
     data = dict(pipeline_version="v1", revision=42, updated_at=NOW, steps={"training": step()})
     data.update(changes)
+    if "execution" in data:
+        data["runtime"] = dict(scope="single", requested_steps=[data["execution"]["current_step"]],
+                               digest="test", executor=dict(host="test", boot=1, pid=1, created=1))
     return m.WorkspaceManifest(**data)
 
 
@@ -79,7 +82,7 @@ def release(**changes):
 def test_manifest_json_roundtrip(factory):
     manifest = factory()
     assert type(manifest).from_json(manifest.to_json()) == manifest
-    assert json.loads(manifest.to_json())["schema_version"] == 1
+    assert json.loads(manifest.to_json())["schema_version"] == (2 if factory is workspace else 1)
 
 
 def test_copy_changes_output_version_without_rewriting_historical_inputs():
@@ -109,7 +112,7 @@ def test_naive_or_numeric_times_rejected(value):
         workspace(updated_at=value)
 
 
-@pytest.mark.parametrize("value", [0, 2, "1", True, 1.0, None])
+@pytest.mark.parametrize("value", [0, 1, 3, "1", "2", True, 1.0, 2.0, None])
 def test_unknown_schema_version_is_integrity_failure(value):
     data = workspace().model_dump(mode="json")
     data["schema_version"] = value

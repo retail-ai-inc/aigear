@@ -3,16 +3,13 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.ms
-#    image: ms_test:latest
+    pull_policy: never
     working_dir: /ms
     ports:
       - 50051:50051
-    command: |
-      sh -c "
-      $$VENV_MS/bin/aigear-task grpc --version logistic_regression &&
-      tail -f /dev/null
-      "
+    command: ["/opt/venv/ms/bin/aigear-task", "grpc", "--version", "logistic_regression"]
     volumes:
+      # Share the full asset tree, including hidden snapshot metadata.
       - .:/ms:rw
 
 # docker compose -f docker-compose-ms.yml up -d

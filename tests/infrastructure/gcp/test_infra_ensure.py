@@ -8,6 +8,16 @@ from aigear.infrastructure.gcp import infra as infra_module
 from aigear.common.config import AppConfig
 
 
+@pytest.fixture(autouse=True)
+def capture_infra_logs(caplog):
+    # The application logger disables propagation; pytest 8 captures root only.
+    infra_module.logger.addHandler(caplog.handler)
+    try:
+        yield
+    finally:
+        infra_module.logger.removeHandler(caplog.handler)
+
+
 def _make_infra():
     """Return an Infra instance with all GCP dependencies mocked."""
     infra = Infra.__new__(Infra)
@@ -32,7 +42,7 @@ def _make_infra():
     infra.service_accounts = MagicMock()
     infra.service_accounts.sa_email = infra.service_account
     infra.model_bucket = MagicMock()
-    infra.model_bucket.trash_lifecycle_status.return_value = 'EXISTS [trash lifecycle: 30 days since Custom-Time]'
+    infra.model_bucket.trash_lifecycle_status.return_value = 'EXISTS'
     infra.release_model_bucket = MagicMock()
     infra.artifacts = MagicMock()
     infra.pubsub = MagicMock()
@@ -80,8 +90,8 @@ def test_constructor_uses_equivalent_bucket_names(bucket_config, monkeypatch):
     infra = Infra()
     calls = constructors["Bucket"].call_args_list
     assert [call.kwargs for call in calls] == [
-        {"bucket_name": "test-sklearn-pipeline", "location": infra.location, "project_id": infra.project_id},
-        {"bucket_name": "test-sklearn-pipeline-service", "location": infra.location, "project_id": infra.project_id},
+        {"bucket_name": "demo-ml-pipeline", "location": infra.location, "project_id": infra.project_id},
+        {"bucket_name": "demo-ml-pipeline-service", "location": infra.location, "project_id": infra.project_id},
     ]
     assert infra.aigear_config is bucket_config
 
@@ -116,7 +126,9 @@ def test_training_lifecycle_and_shared_bucket_resource_dedup(method, days, share
     infra.release_model_bucket.ensure_trash_lifecycle.assert_not_called()
     if method == 'status':
         assert infra.model_bucket.trash_lifecycle_status.call_count == int(days is not None)
-        if days is not None: assert 'Custom-Time' in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert any('Model Bucket' in line and line.rstrip().endswith('EXISTS')
+                   for line in output.splitlines())
     if shared:
         infra.release_model_bucket.describe.assert_not_called()
         infra.release_model_bucket.create.assert_not_called()
@@ -145,8 +157,8 @@ def test_bucket_operations_with_real_config(bucket_config, method, enabled, caps
     if method != "status":
         assert result is True
     output = capsys.readouterr().out + caplog.text
-    assert "test-sklearn-pipeline)" in output
-    assert "test-sklearn-pipeline-service)" in output
+    assert "demo-ml-pipeline)" in output
+    assert "demo-ml-pipeline-service)" in output
     for resource in (infra.model_bucket, infra.release_model_bucket):
         assert resource.create.call_count == int(enabled and method == "create")
         assert resource.delete.call_count == int(enabled and method == "delete")

@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import json
 import logging
 from pathlib import Path
@@ -104,8 +106,11 @@ def generate_aigear_config_schema(
     with open(env_sample, "r", encoding="utf-8") as f:
         all_cfg = json.load(f)
 
+    from copy import deepcopy
+    schema_input = deepcopy(all_cfg["aigear"])
+    schema_input["gcp"]["bucket"]["train_bucket"]["keep_latest"] = 5
     generate_schema_for_json(
-        json_data=all_cfg["aigear"],
+        json_data=schema_input,
         input_file_type=InputFileType.Json,
         output=output_path,
         output_model_type=DataModelType.PydanticBaseModel,
@@ -123,6 +128,7 @@ def generate_aigear_config_schema(
             )
             for name in ("Bucket", "TrainBucket", "ReleaseBucket")
         },
+        "    keep_latest: int": "    keep_latest: Optional[int] = Field(default=None, strict=True, gt=0)",
         "    trash_retention_days: int": (
             "    trash_retention_days: int = Field(default=30, strict=True, gt=0)"
         ),

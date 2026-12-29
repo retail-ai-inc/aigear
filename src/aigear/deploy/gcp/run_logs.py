@@ -2,7 +2,8 @@ from __future__ import annotations
 
 import json
 import re
-from dataclasses import dataclass, field, replace
+import sys
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -17,12 +18,6 @@ _CF_LEGACY_FAIL_TEXT = re.compile(r"Pipeline step failed", re.I)
 # Discovery scans log *entries* (not runs). Use a higher cap than query --limit.
 DISCOVERY_LOG_LIMIT = 1000
 
-_DISCOVER_FAILURE_EVENTS = (
-    "vm_step_failed",
-    "vm_creation_failed",
-)
-
-
 @dataclass
 class RunSummary:
     run_id: str
@@ -32,6 +27,7 @@ class RunSummary:
     project_name: str | None = None
     exit_code: str | None = None
     last_event: str | None = None
+    status: str = "UNKNOWN"
 
     def to_cache_dict(self) -> dict[str, Any]:
         data: dict[str, Any] = {
@@ -40,6 +36,7 @@ class RunSummary:
             "pipeline_version": self.pipeline_version,
             "step_name": self.step_name,
             "project_name": self.project_name,
+            "status": self.status,
         }
         if self.exit_code:
             data["exit_code"] = self.exit_code
@@ -55,6 +52,7 @@ class RunSummary:
             pipeline_version=item["pipeline_version"],
             step_name=item.get("step_name"),
             project_name=item.get("project_name"),
+            status=item.get("status", "UNKNOWN"),
             exit_code=item.get("exit_code"),
             last_event=item.get("last_event"),
         )
@@ -128,46 +126,6 @@ def _summary_from_payload(
     )
 
 
-def _merge_run_summary(
-    by_run_id: dict[str, RunSummary],
-    summary: RunSummary,
-) -> None:
-    existing = by_run_id.get(summary.run_id)
-    if existing is None:
-        by_run_id[summary.run_id] = summary
-        return
-    if summary.run_started_at_utc >= existing.run_started_at_utc:
-        winner, loser = summary, existing
-    else:
-        winner, loser = existing, summary
-    by_run_id[summary.run_id] = replace(
-        winner,
-        exit_code=winner.exit_code or loser.exit_code,
-        last_event=winner.last_event or loser.last_event,
-    )
-
-
-def _ingest_discover_entries(
-    by_run_id: dict[str, RunSummary],
-    entries: list[dict[str, Any]],
-    version: str,
-) -> None:
-    for entry in entries:
-        payload = extract_log_fields(entry)
-        if not payload:
-            continue
-        if payload.get("pipeline_version") not in (None, version):
-            continue
-        timestamp = entry.get("timestamp", "")
-        summary = _summary_from_payload(
-            payload,
-            version,
-            entry_timestamp=timestamp if isinstance(timestamp, str) else "",
-        )
-        if summary:
-            _merge_run_summary(by_run_id, summary)
-
-
 def _query_fields(entry: dict[str, Any]) -> dict[str, str]:
     fields: dict[str, str] = {}
     payload = extract_log_fields(entry) or {}
@@ -176,7 +134,7 @@ def _query_fields(entry: dict[str, Any]) -> dict[str, str]:
     for source in (labels, payload):
         if not isinstance(source, dict):
             continue
-        for key in ("run_id", "step_name", "log_source"):
+        for key in ("run_id", "step_name", "log_source", "pipeline_version", "project_name"):
             value = source.get(key)
             if isinstance(value, str) and value:
                 fields[key] = value
@@ -196,7 +154,7 @@ def _matches_cloud_function_legacy(entry: dict[str, Any], run_id: str) -> bool:
             return True
 
     payload = extract_log_fields(entry) or {}
-    if payload.get("exit_code") and payload.get("run_id") == run_id:
+    if payload.get("exit_code") and payload.get("run_id") == run_id and payload.get("log_source") != "native_deployment":
         return payload.get("log_source") in (None, "cloud_function")
     return False
 
@@ -212,7 +170,7 @@ def _matches_query(entry: dict[str, Any], run_id: str, step: str | None, log_sou
         return True
     if fields.get("log_source") == log_source:
         return True
-    if log_source == "cloud_function" and _matches_cloud_function_legacy(entry, run_id):
+    if not fields.get("log_source") and log_source == "cloud_function" and _matches_cloud_function_legacy(entry, run_id):
         return True
     return False
 
@@ -221,46 +179,80 @@ def _discover_filter_base(start_utc: str, end_utc: str, version: str) -> str:
     return (
         f'timestamp>="{start_utc}" '
         f'AND timestamp<"{end_utc}" '
-        f'AND (jsonPayload.pipeline_version="{version}" OR textPayload:"pipeline_version") '
+        f'AND (jsonPayload.pipeline_version={json.dumps(version)} OR textPayload:"pipeline_version") '
         f'AND (jsonPayload.run_id:* OR textPayload:"run_id")'
     )
 
 
-def discover_runs(
-    version: str,
-    run_date: str,
-    tz_name: str,
-    limit: int = DISCOVERY_LOG_LIMIT,
-) -> list[RunSummary]:
-    """Discover runs for a date/version. Always scans Cloud Logging (never uses cache)."""
-    by_run_id: dict[str, RunSummary] = {}
-    start_utc, end_utc = to_utc_window(run_date, tz_name)
-    project_id = AigearConfig.get_config().gcp.gcp_project_id
-    base = _discover_filter_base(start_utc, end_utc, version)
+def _instant(value):
+    try:
+        parsed = datetime.fromisoformat(value)
+        if parsed.tzinfo:
+            return parsed.astimezone(timezone.utc)
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return datetime.min.replace(tzinfo=timezone.utc)
 
-    initialized_filter = (
-        f"{base} "
-        f'AND (jsonPayload.log_source="cloud_function" OR textPayload:"log_source") '
-        f'AND (jsonPayload.event="run_context_initialized" OR textPayload:"run_context_initialized")'
-    )
-    _ingest_discover_entries(
-        by_run_id,
-        read_logs(filter_expr=initialized_filter, project_id=project_id, limit=limit),
-        version,
-    )
 
-    failure_events = " OR ".join(f'jsonPayload.event="{event}"' for event in _DISCOVER_FAILURE_EVENTS)
-    failure_filter = (
-        f"{base} AND ({failure_events} "
-        f'OR (jsonPayload.event="pipeline_step_failed" AND jsonPayload.log_source="cloud_function"))'
-    )
-    _ingest_discover_entries(
-        by_run_id,
-        read_logs(filter_expr=failure_filter, project_id=project_id, limit=limit),
-        version,
-    )
+def _order(entry):
+    payload = extract_log_fields(entry) or {}
+    event = payload.get("event") or ""
+    rank = {"run_context_initialized": 1, "pipeline_step_started": 2, "pipeline_step_failed": 3,
+            "pipeline_step_finished": 4, "managed_run_failed": 5, "managed_run_succeeded": 5}
+    return (_instant(_timeline_timestamp(entry)), rank.get(event, 0), str(event), json.dumps(entry, sort_keys=True))
 
-    return sorted(by_run_id.values(), key=lambda item: item.run_started_at_utc, reverse=True)
+
+def _warn_limit(entries, limit):
+    if len(entries) >= limit:
+        print(f"Log query reached {limit} entries and may be truncated. Increase the limit.", file=sys.stderr)
+
+
+def discover_runs(version: str, run_date: str, tz_name: str, limit: int = DISCOVERY_LOG_LIMIT) -> list[RunSummary]:
+    start, end = to_utc_window(run_date, tz_name)
+    project = AigearConfig.get_config().gcp.gcp_project_id
+    base = _discover_filter_base(start, end, version)
+    groups = [
+        ("run_context_initialized", "managed_run_succeeded", "managed_run_failed"),
+        ("vm_step_failed", "vm_creation_failed", "managed_vm_dispatch_failed", "managed_vm_dispatch_unconfirmed", "vm_created",
+         "vm_created_in_zone", "vm_creation_started", "vm_startup", "pipeline_step_started",
+         "pipeline_step_failed", "pipeline_step_finished", "pipeline_step_cancelled", "pipeline_step_unconfirmed"),
+    ]
+    sources = ('jsonPayload.log_source="cloud_function" OR jsonPayload.log_source="ml_pipeline" '
+               'OR jsonPayload.log_source="native_deployment" OR textPayload:"run_id"')
+    events = {}
+    for names in groups:
+        terms = " OR ".join(f'jsonPayload.event="{name}" OR textPayload:"{name}"' for name in names)
+        entries = read_logs(filter_expr=f"{base} AND ({sources}) AND ({terms})", project_id=project, limit=limit)
+        _warn_limit(entries, limit)
+        for entry in entries:
+            p = extract_log_fields(entry) or {}
+            if p.get("log_source") not in (None, "ml_pipeline", "cloud_function", "native_deployment"):
+                continue
+            if p.get("pipeline_version") != version or not p.get("run_id"):
+                continue
+            if p.get("event") and not any(p["event"] in group for group in groups):
+                continue
+            key = p.get("project_name") or "", version, p["run_id"]
+            events.setdefault(key, []).append(entry)
+    runs = []
+    for group in events.values():
+        ordered = sorted(group, key=_order)
+        payloads = [extract_log_fields(entry) for entry in ordered]
+        starts = [p["run_started_at_utc"] for p in payloads if p.get("run_started_at_utc")]
+        if not starts and any(p.get("runtime_schema_version") == 2 for p in payloads):
+            continue
+        started = min(starts, key=_instant) if starts else _timeline_timestamp(ordered[0])
+        if not _instant(start) <= _instant(started) < _instant(end):
+            continue
+        last = payloads[-1]
+        result = _summary_from_payload(dict(last, run_started_at_utc=started), version)
+        if result:
+            terminal = {p["event"] for p in payloads if p.get("event") in groups[0][1:]}
+            result.status = ("CONFLICT" if len(terminal) > 1 else next(iter(terminal)).removeprefix("managed_run_").upper()
+                             if terminal else "UNKNOWN")
+            result.exit_code = next((str(p["exit_code"]) for p in reversed(payloads) if p.get("exit_code")), None)
+            runs.append(result)
+    return sorted(runs, key=lambda r: (_instant(r.run_started_at_utc), r.project_name or "", r.run_id), reverse=True)
 
 
 def query_logs_by_run_id(
@@ -268,27 +260,38 @@ def query_logs_by_run_id(
     step: str | None,
     log_source: str | None,
     limit: int,
+    *, version: str | None = None,
 ) -> list[dict[str, Any]]:
-    cached = load_logs_from_cache(run_id, step, log_source, limit)
+    project_id = AigearConfig.get_config().gcp.gcp_project_id
+    cache = dict(project_id=project_id, version=version)
+    cached = load_logs_from_cache(run_id, step, log_source, limit, **cache)
     if cached:
         return cached
 
     clauses = [
-        f'(jsonPayload.run_id="{run_id}" OR labels.run_id="{run_id}" OR textPayload:"run_id")'
+        f'(jsonPayload.run_id={json.dumps(run_id)} OR labels.run_id={json.dumps(run_id)} OR textPayload:{json.dumps(run_id)})'
     ]
     if step:
         clauses.append(
-            f'(jsonPayload.step_name="{step}" OR labels.step_name="{step}" OR textPayload:"step_name")'
+            f'(jsonPayload.step_name={json.dumps(step)} OR labels.step_name={json.dumps(step)} OR textPayload:"step_name")'
         )
     if log_source:
         clauses.append(
             f'(jsonPayload.log_source="{log_source}" OR labels.log_source="{log_source}" OR textPayload:"log_source")'
         )
+    if version:
+        clauses.append(f'(jsonPayload.pipeline_version={json.dumps(version)} OR labels.pipeline_version={json.dumps(version)} '
+                       'OR textPayload:"pipeline_version")')
     filter_expr = " AND ".join(clauses)
-    project_id = AigearConfig.get_config().gcp.gcp_project_id
     entries = read_logs(filter_expr=filter_expr, project_id=project_id, limit=limit)
-    matched = [entry for entry in entries if _matches_query(entry, run_id, step, log_source)]
-    save_logs_to_cache(run_id, step, log_source, limit, matched)
+    _warn_limit(entries, limit)
+    matched = [entry for entry in entries if _matches_query(entry, run_id, step, log_source)
+               and (not version or _query_fields(entry).get("pipeline_version") == version)]
+    payloads = [extract_log_fields(e) or {} for e in matched]
+    if len(entries) < limit and version and any(p.get("event") == "managed_run_succeeded" and
+            p.get("requested_steps") and p["requested_steps"] == p.get("committed_steps") and
+            p.get("archive_status") == "archived" for p in payloads):
+        save_logs_to_cache(run_id, step, log_source, limit, matched, **cache)
     return matched
 
 
@@ -317,7 +320,7 @@ def _format_cf_fail_detail(payload: dict[str, Any]) -> str:
     if isinstance(detail, str) and detail:
         suffix = detail if not parts else f"({detail})"
         parts.append(suffix)
-    return " ".join(parts) if parts else "infrastructure failure"
+    return " ".join(parts) if parts else payload.get("failure_stage") or "infrastructure failure"
 
 
 def _format_result_value(result: Any) -> str:
@@ -345,7 +348,7 @@ def _format_duration_cell(duration_ms: int | None, started_at: str | None, finis
 
 
 def _timeline_timestamp(entry: dict[str, Any]) -> str:
-    timestamp = entry.get("timestamp", "")
+    timestamp = (extract_log_fields(entry) or {}).get("event_time") or entry.get("timestamp", "")
     return timestamp if isinstance(timestamp, str) else ""
 
 
@@ -356,9 +359,29 @@ def build_step_timeline(
 ) -> list[StepTimelineRow]:
     states: dict[str, StepTimelineRow] = {}
 
-    for entry in sorted(entries, key=_timeline_timestamp):
+    ordered = sorted(entries, key=_order)
+    confirmed = set()
+    planned = []
+    attempts = {}
+    failed = {}
+    for entry in ordered:
         payload = extract_log_fields(entry) or {}
-        step_name = _query_fields(entry).get("step_name")
+        if payload.get("event") in {"run_context_initialized", "managed_run_succeeded", "managed_run_failed"}:
+            planned = payload.get("requested_steps") or planned
+            if payload.get("event") == "managed_run_failed" and payload.get("failed_step"):
+                failed[payload["failed_step"]] = payload.get("failure_stage")
+            prefix = payload.get("committed_steps", [])
+            if prefix == planned[:len(prefix)]:
+                confirmed.update(prefix)
+    seen = set()
+    for entry in ordered:
+        payload = extract_log_fields(entry) or {}
+        event_id = payload.get("event_id")
+        if event_id:
+            if event_id in seen:
+                continue
+            seen.add(event_id)
+        step_name = _query_fields(entry).get("step_name") or payload.get("failed_step")
         if not isinstance(step_name, str) or not step_name:
             continue
         if step_filter and step_name != step_filter:
@@ -380,9 +403,19 @@ def build_step_timeline(
 
         timestamp = _timeline_timestamp(entry)
         log_source = payload.get("log_source")
+        attempt = payload.get("attempt_id")
         row = states.get(step_name)
+        if row and row.status == "FAILED" and event == "pipeline_step_started" and attempts.get(step_name) == attempt:
+            continue
+        if row and row.status == "OK" and event not in {"pipeline_step_result", "pipeline_step_finished"}:
+            continue
+        if attempt and event == "pipeline_step_started" and attempts.get(step_name) != attempt:
+            row = None
+            attempts[step_name] = attempt
+        if attempt and attempts.get(step_name, attempt) != attempt and event != "pipeline_step_finished":
+            continue
         if row is None:
-            row = StepTimelineRow(step_name=step_name, status="PENDING")
+            row = StepTimelineRow(step_name=step_name, status="UNKNOWN")
             states[step_name] = row
 
         if isinstance(error_message, str) and error_message.strip():
@@ -401,7 +434,13 @@ def build_step_timeline(
                 row.finished_at = timestamp or row.finished_at
                 row.detail = error_message.splitlines()[0]
 
-        if event in ("pipeline_step_started", "vm_startup"):
+        if event == "managed_vm_dispatch_unconfirmed":
+            if row.status in {"PENDING", "UNKNOWN"}:
+                row.status, row.detail = "UNKNOWN", "VM creation unconfirmed"
+        elif event == "pipeline_step_unconfirmed":
+            row.status = "UNKNOWN"
+            row.detail = "Commit or external result unconfirmed"
+        elif event == "pipeline_step_started":
             if timestamp:
                 if event == "pipeline_step_started" or not row.started_at:
                     row.started_at = timestamp
@@ -413,20 +452,22 @@ def build_step_timeline(
             duration_ms = payload.get("duration_ms")
             if isinstance(duration_ms, int):
                 row.duration_ms = duration_ms
-        elif event == "pipeline_completed":
+        elif event == "pipeline_completed" and payload.get("runtime_schema_version") != 2:
             if timestamp:
                 row.finished_at = timestamp
             row.status = "OK"
         elif event == "pipeline_step_result":
             row.result = _format_result_value(payload.get("result"))
         elif event == "pipeline_step_cancelled":
-            if row.status in ("PENDING", "CANCELLED"):
+            if row.status in ("PENDING", "UNKNOWN", "CANCELLED"):
                 row.status = "CANCELLED"
                 row.detail = payload.get("detail") or (
                     f"Stopped after {payload.get('failed_step', 'previous step')} failed"
                 )
         elif event in (
             "pipeline_step_failed",
+            "managed_run_failed",
+            "managed_vm_dispatch_failed",
             "vm_step_failed",
             "vm_creation_failed",
             "task_validation_failed",
@@ -438,7 +479,9 @@ def build_step_timeline(
             duration_ms = payload.get("duration_ms")
             if isinstance(duration_ms, int):
                 row.duration_ms = duration_ms
-            if event == "vm_creation_failed":
+            if event in {"managed_run_failed", "managed_vm_dispatch_failed"}:
+                row.detail = row.detail or payload.get("failure_stage") or event
+            elif event == "vm_creation_failed":
                 row.detail = "vm_creation_failed"
             elif event in ("task_validation_failed", "pipeline_command_build_failed"):
                 row.detail = str(error_message or event)
@@ -457,10 +500,20 @@ def build_step_timeline(
             if isinstance(detail, str) and detail and detail not in row.errors:
                 row.errors.append(detail)
 
+    for name in planned:
+        row = states.setdefault(name, StepTimelineRow(name, "PENDING"))
+        if name in failed and name not in confirmed:
+            row.status, row.detail = "FAILED", row.detail or failed[name]
+        if name in confirmed:
+            if row.status in {"FAILED", "CANCELLED"}:
+                row.errors.append("Conflicting commit and failure events")
+            row.status = "OK"
+            row.detail = "Committed (run event)" if not row.finished_at or row.errors else row.detail
     rows = list(states.values())
     if step_filter:
         rows = [row for row in rows if row.step_name == step_filter]
-    rows.sort(key=lambda item: item.started_at or "9999")
+    rows.sort(key=lambda item: (planned.index(item.step_name) if item.step_name in planned else len(planned),
+                                item.started_at or "9999"))
     return rows
 
 
@@ -479,7 +532,7 @@ def format_step_timeline(
         started = row.started_at or "—"
         finished = row.finished_at or "—"
         duration = _format_duration_cell(row.duration_ms, row.started_at, row.finished_at)
-        detail = row.detail or (row.result if row.status == "OK" else "—")
+        detail = row.detail or (row.result if row.status == "OK" else None) or "—"
         display_rows.append((row.step_name, row.status, started, finished, duration, detail))
 
     step_width = max(15, len("STEP"), *(len(item[0]) for item in display_rows))

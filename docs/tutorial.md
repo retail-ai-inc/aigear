@@ -1,732 +1,395 @@
-# Tutorial: Sklearn Pipeline
+# Sklearn pipeline tutorial
 
-This tutorial walks through a complete, end-to-end example — training a **Logistic Regression** classifier on the breast cancer dataset and deploying it as a **gRPC microservice** — using the `aigear_sklearn_pipeline` demo located in `example/aigear_sklearn_pipeline/`.
+Train a logistic regression model on the sklearn breast cancer dataset, serve the model and its fitted scaler together, then optionally deploy the same pipeline on GKE. The local path needs Python 3.12, uv and Docker Compose with BuildKit. You can complete it without a cloud account.
 
-For a quick reference of all configuration parameters, see the [Configuration Guide](route-guide.md). For full CLI documentation, see the [CLI Reference](cli-reference.md).
+This tutorial targets Aigear 0.3.0. The installation command below requires that release to be available on your package index. Use Linux x86-64 containers with the generated uv workspace.
 
----
+| Stage | Reads | Produces |
+| --- | --- | --- |
+| `fetch_data` | Bundled sklearn dataset | `dataset/breast_cancer.pkl` |
+| `preprocessing` | Dataset | `features/features_data.pkl` and `features/scaler_model.pkl` |
+| `training` | Scaled training and test data | `training/logistic_regression.pkl`, a registered snapshot and, on GCS, a release containing the model and scaler |
+| `model_service` | One verified group of files | Predictions on port 50051 and gRPC Health on 50052 |
 
-## Prerequisites
+## 1. Prepare a fresh project
 
-Before starting, make sure the following tools are installed and authenticated:
+Activate a dedicated Python 3.12 environment and keep it active for all host commands, including `python req.py`. Start Docker Desktop with Linux containers or another compatible Docker engine. Run these commands from the directory where you want to create the project.
 
-- **Python 3.9+** with `pip install -U aigear`
-- **[Docker Desktop](https://www.docker.com/products/docker-desktop/)** — with **Kubernetes enabled** (Settings → Kubernetes → Enable Kubernetes)
-- **[gcloud CLI](https://cloud.google.com/sdk/docs/install)** — authenticated via `gcloud auth login`
-- **[kubectl](https://kubernetes.io/docs/tasks/tools/)** — for Kubernetes deployments
-
-> **No GCP account?** You can still follow Steps 1–7 locally by setting `gcs_switch = False` in `src/pipelines/common/constant.py`. GCS, Cloud Scheduler, and GKE steps require a GCP project.
-
----
-
-## What We're Building
-
-```
-Breast Cancer Dataset (sklearn)
-        │
-        ▼
-  [fetch_data]  ──── saves breast_cancer.pkl ──────────────────► GCS bucket
-        │
-        ▼
-[preprocessing] ──── StandardScaler + train/test split ─────────► GCS bucket
-        │              saves features_data.pkl + scaler_model.pkl
-        ▼
-  [training]    ──── LogisticRegression.fit() ─────────────────► GCS bucket
-        │              saves logistic_regression.pkl
-        ▼
-[model_service] ──── loads scaler + model, serves gRPC predict()
+```sh
+python -m pip install "aigear==0.3.0" "uv==0.13.6"
+aigear-init --name aigear_sklearn_pipeline --pipeline_versions logistic_regression
+cd aigear_sklearn_pipeline
 ```
 
-Each step runs as an isolated Python function, containerized in Docker, and optionally scheduled on GCP Cloud Scheduler. The trained model is then deployed as a gRPC microservice locally or on GKE.
+With a stable release, `aigear-init` pins the installed `aigear` version in `uv_env/pyproject.toml` and generates `uv_env/uv.lock`. Keep the generated Dockerfiles. Both images install the package from the shared lock.
 
----
+Add NumPy and scikit-learn to the shared workspace so training and serving use the same versions.
 
-## 1. Project Structure
-
-The demo project lives in `example/aigear_sklearn_pipeline/`. Its directory layout mirrors what `aigear-init` generates:
-
-```text
-aigear_sklearn_pipeline/
-├── config_schema/               # Auto-generated Pydantic schema (from aigear-env-schema)
-├── src/
-│   └── pipelines/
-│       ├── common/
-│       │   └── constant.py      # Shared constants (e.g. gcs_switch)
-│       └── logistic_regression/ # Pipeline version directory
-│           ├── fetch_data/
-│           │   └── data_from_sklearn.py
-│           ├── preprocessing/
-│           │   └── feature_processing.py
-│           ├── training/
-│           │   └── train.py
-│           └── model_service/
-│               ├── logistic_regression_service.py
-│               ├── grpc_deployment_local.yaml
-│               ├── grpc_deployment_staging.yaml
-│               └── grpc_deployment_production.yaml
-├── Dockerfile.pl                # Pipeline container (fetch_data → preprocessing → training)
-├── Dockerfile.ms                # Model service container (gRPC inference server)
-├── requirements_pl.txt          # Pipeline dependencies: aigear, numpy, scikit-learn
-├── requirements_ms.txt          # Model service dependencies
-└── env.sample.json              # Configuration template — copy to env.json
+```sh
+uv add --project uv_env --no-sync "numpy==2.4.2" "scikit-learn==1.8.0"
+uv lock --project uv_env --check
 ```
 
-> **Note on pipeline version naming:** In this demo the pipeline version directory is named `logistic_regression` (not `v1`). Aigear uses this directory name as the `pipeline_version` argument passed to every step function.
+## 2. Configure local storage
 
----
+Save the [complete sklearn JSON](configuration.md#4-complete-envjson-example) as `env.json` in the project root. The example sets `aigear.gcp.bucket.on` to `false` for local storage. Keep the bucket names in place. Aigear uses the training bucket name as a local directory. Leave `env.json` out of Git.
 
-## 2. Configure `env.json`
+The example reads settings through `AppConfig` directly. If you prefer typed
+configuration, you can [generate a schema](cli-reference.md#aigear-env-schema).
+Restart running processes after changing `env.json`.
 
-Copy the sample configuration and fill in your GCP details:
+## 3. Implement the pipeline
 
-```bash
-cd example/aigear_sklearn_pipeline
-cp env.sample.json env.json
-```
+Save each module under `src/pipelines/logistic_regression/` using the relative
+paths below. The import paths match the configuration in step 2. Only
+deserialize artifacts from trusted sources.
 
-The key sections in `env.json` for this demo:
+### `fetch_data/data_from_sklearn.py`
 
-```json
-{
-    "project_name": "aigear_sklearn_pipeline",
-    "environment": "staging",
-    "aigear": {
-        "gcp": {
-            "gcp_project_id": "YOUR_GCP_PROJECT_ID",
-            "location": "asia-northeast1",
-            "bucket": {
-                "on": true,
-                "bucket_name": "test-sklearn-pipeline",
-                "bucket_name_for_release": "test-sklearn-pipeline-service"
-            },
-            "kms": {
-                "on": false,
-                "keyring_name": "test-sklearn-pipeline-keyring",
-                "key_name": "test-sklearn-pipeline-key"
-            },
-            "cloud_function": {
-                "on": true,
-                "function_name": "test-sklearn-pipeline-run"
-            },
-            "iam": {
-                "on": true,
-                "account_name": "test-sklearn-pipeline"
-            },
-            "pub_sub": {
-                "on": true,
-                "topic_name": "test-sklearn-pipeline-pubsub"
-            },
-            "artifacts": {
-                "on": true,
-                "repository_name": "test-sklearn-pipeline-images",
-                "ms_image_name": "test-sklearn-model-service",
-                "pl_image_name": "test-sklearn",
-                "image_tag": "latest"
-            },
-            "kubernetes": {
-                "on": true,
-                "cluster_name": "test-sklearn-pipeline-service-cluster",
-                "num_nodes": 1,
-                "min_nodes": 1,
-                "max_nodes": 5
-            }
-        },
-        "slack": { "on": false, "webhook_url": "" }
-    },
-    "pipelines": {
-        "logistic_regression": {
-            "venv_pl": "pl",
-            "scheduler": {
-                "name": "test-sklearn-pipeline",
-                "schedule": "45 21 * * 0",
-                "time_zone": "Asia/Tokyo"
-            },
-            "fetch_data": {
-                "parameters": { "data_file_name": "breast_cancer.pkl" },
-                "resources": { "vm_name": "test-sklearn-fetch-data-vm", "disk_size_gb": "50", "spec": "e2-medium", "gpu": false },
-                "pipeline_step": "src.pipelines.logistic_regression.fetch_data.data_from_sklearn.fetch_data"
-            },
-            "preprocessing": {
-                "parameters": {
-                    "feature_file_name": "features_data.pkl",
-                    "scaler_model": "scaler_model.pkl"
-                },
-                "resources": { "vm_name": "test-sklearn-preprocessing-vm", "disk_size_gb": "50", "spec": "e2-medium", "gpu": false },
-                "pipeline_step": "src.pipelines.logistic_regression.preprocessing.feature_processing.feature_processing"
-            },
-            "training": {
-                "parameters": { "logistic_model": "logistic_regression.pkl" },
-                "resources": { "vm_name": "test-sklearn-training-vm", "disk_size_gb": "50", "spec": "e2-medium", "gpu": false },
-                "pipeline_step": "src.pipelines.logistic_regression.training.train.train_model"
-            },
-            "model_service": {
-                "release": true,
-                "venv_ms": "ms",
-                "grpc": {
-                    "keep_alive": { "time": 60, "timeout": 5 },
-                    "service_host": "0.0.0.0",
-                    "port": "50051",
-                    "multi_processing": { "on": false, "process_count": 3, "thread_count": 1, "disable_omp": true },
-                    "sentry": { "on": false, "dsn": "", "traces_sample_rate": 1.0 }
-                },
-                "resources": { "vm_name": "test-sklearn-model-service-vm", "disk_size_gb": "50", "spec": "e2-medium", "gpu": false },
-                "model_class_path": "src.pipelines.logistic_regression.model_service.logistic_regression_service.ModelService"
-            }
-        }
-    }
-}
-```
-
----
-
-## 3. Generate Config Schema (Recommended)
-
-Auto-generate a typed Pydantic schema from your `env.json` so all pipeline code gets full IDE auto-complete:
-
-```bash
-aigear-env-schema --generate
-# Force regenerate after env.json changes
-aigear-env-schema --generate --force
-# Show current schema content
-aigear-env-schema --show
-# Delete schema
-aigear-env-schema --delete
-```
-
-This writes a schema to `config_schema/env_schema.py`. Every pipeline step imports it:
+Load the dataset, write it to the path provided by Aigear and call
+`upload()` to save it in the configured storage backend.
 
 ```python
-from aigear.common.config import EnvConfig
-from config_schema.env_schema import EnvSchema
-
-env_config = EnvConfig.get_config_with_schema(EnvSchema)
-
-# Fully typed — no magic string keys
-project_id   = env_config.aigear.gcp.gcp_project_id
-bucket_name  = env_config.aigear.gcp.bucket.bucket_name
-data_file    = env_config.pipelines.logistic_regression.fetch_data.parameters.data_file_name
-```
-
----
-
-## 4. Create GCP Infrastructure
-
-This single command provisions all GCP resources declared in `env.json`:
-
-```bash
-aigear-infra --create
-```
-
-Resources are created in three phases:
-
-1. **Service Account** — created first; IAM bindings wait for propagation automatically
-2. **Buckets, Artifact Registry, Pub/Sub, KMS, Cloud Build, Pre-VM Image, Kubernetes, Cloud Function** — run in **parallel**
-3. **Eventarc Pub/Sub trigger** — created last
-
-Each step is idempotent — re-running the command safely skips already-existing resources. The log output uses structured JSON and shows only meaningful status per step.
-
-> **Requires owner-level GCP access.** Infrastructure creation takes approximately 2 hours for a full GKE cluster. Run this from Cloud Shell or a machine with `gcloud auth login` completed.
-
----
-
-## 5. Pipeline Step Implementation
-
-Each step is a plain Python function that accepts `pipeline_version` as its only argument. `AssetManagement` handles local ↔ GCS file I/O transparently based on the `bucket_on` flag.
-
-In local mode (`bucket_on=False`), `AssetManagement` requires a non-empty `bucket_name`; omitting it raises a `ValueError` explaining the requirement. Files are stored under `asset/<bucket_name>/<pipeline_version>/<data_type>/`. Local `copy_blob` creates missing destination parent directories automatically. When using `LocalGCSMock` directly, the bucket path accepts a string or `Path`; passing `None` or an empty name uses the `gcs_mock` directory under the current working directory. `bucket_client(bucket_on=False)` also uses this default when `bucket_name` is omitted.
-
-### 5.1 `fetch_data` — Load the dataset
-
-`src/pipelines/logistic_regression/fetch_data/data_from_sklearn.py`
-
-```python
-from sklearn.datasets import load_breast_cancer
 import pickle
-from aigear.common.logger import Logging
-from aigear.management.asset import AssetManagement
-from aigear.common.config import EnvConfig
-from config_schema.env_schema import EnvSchema
-from src.pipelines.common.constant import gcs_switch
 
-logger = Logging(log_name=__name__).console_logging()
+from sklearn.datasets import load_breast_cancer
 
-
-def get_data(save_path):
-    data = load_breast_cancer()
-    with open(save_path, "wb") as f:
-        pickle.dump(data, f)
+from aigear import AssetManager, AssetType
+from aigear.common.config import AppConfig
 
 
 def fetch_data(pipeline_version):
-    logger.info("-----fetch data-----")
-    env_config = EnvConfig.get_config_with_schema(EnvSchema)
-    asset_management = AssetManagement(
-        pipeline_version=pipeline_version,
-        data_type="dataset",
-        project_id=env_config.aigear.gcp.gcp_project_id,
-        bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-        bucket_on=gcs_switch,
-    )
-    data_file_name = env_config.pipelines.logistic_regression.fetch_data.parameters.data_file_name
-    save_path = asset_management.get_local_path(local_file_name=data_file_name)
-    get_data(save_path)
-    asset_management.upload(data_file_name)
-    logger.info("-----fetch data completed-----")
+    data = load_breast_cancer()
+    config = AppConfig.pipeline(pipeline_version)
+    name = config["fetch_data"]["parameters"]["data_file_name"]
+
+    with AssetManager.from_config(pipeline_version) as assets:
+        dataset = assets.switch(AssetType.DATASET)
+        path = dataset.get_local_path(name)
+        path.write_bytes(pickle.dumps(data))
+        dataset.upload(name)
 ```
 
-**What it does:** Loads the sklearn breast cancer dataset, pickles it locally, and uploads `breast_cancer.pkl` to GCS under `logistic_regression/dataset/`.
+### `preprocessing/feature_processing.py`
 
----
-
-### 5.2 `preprocessing` — Feature engineering
-
-`src/pipelines/logistic_regression/preprocessing/feature_processing.py`
+When this step calls `download()`, Aigear automatically records which file
+it read from `fetch_data`. Fit the scaler on the training split only, then
+save both the scaled data and the fitted scaler.
 
 ```python
 import pickle
-from sklearn.preprocessing import StandardScaler
+
 from sklearn.model_selection import train_test_split
-from aigear.management.asset import AssetManagement
-from aigear.common.config import EnvConfig
-from config_schema.env_schema import EnvSchema
-from src.pipelines.common.constant import gcs_switch
+from sklearn.preprocessing import StandardScaler
+
+from aigear import AssetManager, AssetType
+from aigear.common.config import AppConfig
 
 
 def feature_processing(pipeline_version):
-    env_config = EnvConfig.get_config_with_schema(EnvSchema)
-
-    # Download raw dataset from GCS
-    dataset_management = AssetManagement(
-        pipeline_version=pipeline_version,
-        data_type="dataset",
-        project_id=env_config.aigear.gcp.gcp_project_id,
-        bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-        bucket_on=gcs_switch,
-    )
-    data_file_name = env_config.pipelines.logistic_regression.fetch_data.parameters.data_file_name
-    data_local_path = dataset_management.download(file_name=data_file_name)
-
-    with open(data_local_path, "rb") as f:
-        dataset = pickle.load(f)
-
-    # Split and scale
-    x_train, x_test, y_train, y_test = train_test_split(
-        dataset.data, dataset.target, test_size=0.2, random_state=42, stratify=dataset.target
-    )
-    scaler = StandardScaler()
-    x_train_scaled = scaler.fit_transform(x_train)
-    x_test_scaled  = scaler.transform(x_test)
-
-    # Upload processed features and fitted scaler
-    feature_management = AssetManagement(
-        pipeline_version=pipeline_version,
-        data_type="feature",
-        project_id=env_config.aigear.gcp.gcp_project_id,
-        bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-        bucket_on=gcs_switch,
-    )
-    feature_file_name = env_config.pipelines.logistic_regression.preprocessing.parameters.feature_file_name
-    feature_path = feature_management.get_local_path(local_file_name=feature_file_name)
-    with open(feature_path, "wb") as f:
-        pickle.dump([x_train_scaled, x_test_scaled, y_train, y_test], f)
-    feature_management.upload(feature_file_name)
-
-    scaler_file_name = env_config.pipelines.logistic_regression.preprocessing.parameters.scaler_model
-    scaler_path = feature_management.get_local_path(local_file_name=scaler_file_name)
-    with open(scaler_path, "wb") as f:
-        pickle.dump(scaler, f)
-    feature_management.upload(scaler_file_name)
+    config = AppConfig.pipeline(pipeline_version)
+    params = config["preprocessing"]["parameters"]
+    with AssetManager.from_config(pipeline_version) as assets:
+        dataset = assets.switch(AssetType.DATASET)
+        path = dataset.download(config["fetch_data"]["parameters"]["data_file_name"])
+        data = pickle.loads(path.read_bytes())
+        x, test, y, labels = train_test_split(
+            data.data, data.target, test_size=0.2, random_state=42, stratify=data.target
+        )
+        scaler = StandardScaler().fit(x)
+        rows = [scaler.transform(x), scaler.transform(test), y, labels]
+        features = assets.switch(AssetType.FEATURES)
+        for name, value in [(params["feature_file_name"], rows), (params["scaler_model"], scaler)]:
+            features.get_local_path(name).write_bytes(pickle.dumps(value))
+            features.upload(name)
 ```
 
-**What it does:** Downloads `breast_cancer.pkl`, applies an 80/20 stratified split, fits a `StandardScaler`, and uploads `features_data.pkl` and `scaler_model.pkl` to GCS under `logistic_regression/feature/`.
-
----
-
-### 5.3 `training` — Model training
-
-`src/pipelines/logistic_regression/training/train.py`
+### `training/train.py`
 
 ```python
 import pickle
+
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, classification_report
-from aigear.management.asset import AssetManagement
-from aigear.common.config import EnvConfig
-from config_schema.env_schema import EnvSchema
-from src.pipelines.common.constant import gcs_switch
+
+from aigear import AssetManager, AssetType
+from aigear.common.config import AppConfig
 
 
 def train_model(pipeline_version):
-    env_config = EnvConfig.get_config_with_schema(EnvSchema)
-
-    # Download pre-processed features
-    feature_management = AssetManagement(
-        pipeline_version=pipeline_version,
-        data_type="feature",
-        project_id=env_config.aigear.gcp.gcp_project_id,
-        bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-        bucket_on=gcs_switch,
-    )
-    feature_file_name = env_config.pipelines.logistic_regression.preprocessing.parameters.feature_file_name
-    features_path = feature_management.download(feature_file_name)
-    with open(features_path, "rb") as f:
-        x_train, x_test, y_train, y_test = pickle.load(f)
-
-    # Train
-    model = LogisticRegression(max_iter=1000, random_state=42)
-    model.fit(x_train, y_train)
-    y_pred = model.predict(x_test)
-    print("Accuracy:", accuracy_score(y_test, y_pred))
-    print(classification_report(y_test, y_pred))
-
-    # Upload trained model
-    training_management = AssetManagement(
-        pipeline_version=pipeline_version,
-        data_type="training",
-        project_id=env_config.aigear.gcp.gcp_project_id,
-        bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-        bucket_on=gcs_switch,
-    )
-    model_name = env_config.pipelines.logistic_regression.training.parameters.logistic_model
-    model_path = training_management.get_local_path(model_name)
-    with open(model_path, "wb") as f:
-        pickle.dump(model, f)
-    training_management.upload(model_name)
+    config = AppConfig.pipeline(pipeline_version)
+    params = config["preprocessing"]["parameters"]
+    with AssetManager.from_config(pipeline_version) as assets:
+        path = assets.switch(AssetType.FEATURES).download(params["feature_file_name"])
+        x, test, y, labels = pickle.loads(path.read_bytes())
+        model = LogisticRegression(max_iter=1000, random_state=42).fit(x, y)
+        print("Accuracy", model.score(test, labels))
+        training = assets.switch(AssetType.TRAINING)
+        name = config["training"]["parameters"]["logistic_model"]
+        training.get_local_path(name).write_bytes(pickle.dumps(model))
+        training.upload(name)
+        assets.register_snapshot()
+        assets.publish_model(extra_files=["features/" + params["scaler_model"]])
 ```
 
-**What it does:** Downloads `features_data.pkl`, fits a `LogisticRegression`, prints accuracy and classification report, and uploads `logistic_regression.pkl` to GCS under `logistic_regression/training/`.
+Register after the last upload. Publication includes the scaler explicitly because it belongs to `features/`. Local publication returns `skipped` and serving reads the latest sealed snapshot. GCS publication changes the live release. For a separate approval step, follow the [model release guide](asset-management.md#evaluate-and-release) before scheduling deployment.
 
----
-
-### 5.4 `model_service` — gRPC inference
-
-`src/pipelines/logistic_regression/model_service/logistic_regression_service.py`
+### `model_service/logistic_regression_service.py`
 
 ```python
 import pickle
-import numpy as np
-from aigear.management.asset import AssetManagement
-from aigear.common.config import EnvConfig
-from config_schema.env_schema import EnvSchema
-from src.pipelines.common.constant import gcs_switch
+
+from aigear import AssetManager
+from aigear.common.config import AppConfig
 
 
 class ModelService:
     def __init__(self):
-        self.scaler_model, self.logistic_model = self.load_all_model()
+        version = "logistic_regression"
+        config = AppConfig.pipeline(version)
+        scaler_name = config["preprocessing"]["parameters"]["scaler_model"]
+        model_name = config["training"]["parameters"]["logistic_model"]
+        with AssetManager.from_config(version) as assets:
+            with assets.read_release_files() as group:
+                self.scaler = pickle.loads(group.files[scaler_name].read_bytes())
+                self.model = pickle.loads(group.files[model_name].read_bytes())
+                self.aigear_release_id = getattr(group.manifest, "operation_id", None)
 
     def predict(self, data):
-        features = np.array([data["features"]])
-        features_scaled = self.scaler_model.transform(features)
-        predict_class = self.logistic_model.predict(features_scaled)
-        print("Model prediction results:", predict_class[0])
-        return predict_class.tolist()
-
-    @staticmethod
-    def _load_model(model_path):
-        with open(model_path, "rb") as f:
-            return pickle.load(f)
-
-    def load_all_model(self):
-        env_config = EnvConfig.get_config_with_schema(EnvSchema)
-
-        feature_management = AssetManagement(
-            pipeline_version="logistic_regression",
-            data_type="feature",
-            project_id=env_config.aigear.gcp.gcp_project_id,
-            bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-            bucket_on=gcs_switch,
-        )
-        scaler_model_name = env_config.pipelines.logistic_regression.preprocessing.parameters.scaler_model
-        scaler_model_path = feature_management.download(scaler_model_name)
-
-        training_management = AssetManagement(
-            pipeline_version="logistic_regression",
-            data_type="training",
-            project_id=env_config.aigear.gcp.gcp_project_id,
-            bucket_name=env_config.aigear.gcp.bucket.bucket_name,
-            bucket_on=gcs_switch,
-        )
-        model_name = env_config.pipelines.logistic_regression.training.parameters.logistic_model
-        model_path = training_management.download(model_name)
-
-        return self._load_model(scaler_model_path), self._load_model(model_path)
+        rows = self.scaler.transform([data["features"]])
+        return self.model.predict(rows).tolist()
 ```
 
-**What it does:** On startup, downloads the fitted scaler and trained model from GCS. The `predict(data)` method applies the scaler then returns the logistic regression prediction. Aigear wraps this class in a gRPC server automatically.
+Load both objects before the temporary paths expire. A missing file, invalid release or failed decode should fail startup. The server uses `aigear_release_id` for the optional `aigear-release-id` response trailer.
 
----
+## 4. Train and serve locally
 
-## 6. Docker Images(Artifact Registry)
+Run training from the project root. Wait for the command to finish successfully and check the printed accuracy before starting the service.
 
-The demo uses two separate Dockerfiles with [uv](https://github.com/astral-sh/uv) for fast dependency installation:
-
-**`Dockerfile.pl`** (pipeline — fetch_data, preprocessing, training):
-```dockerfile
-FROM python:3.12-slim-bookworm
-COPY --from=ghcr.io/astral-sh/uv:0.11.6 /uv /uvx /bin/
-
-# Fixed by aigear/common/constant.py (VENV_BASE_DIR). Do NOT change.
-ENV VENV_BASE=/opt/venv \
-    UV_LINK_MODE=copy
-
-# venv name must match venv_pl in env.json. Add one block per pipeline.
-ENV VENV_PL=${VENV_BASE}/pl
-
-WORKDIR /pl
-
-COPY requirements_pl.txt ./
-
-RUN --mount=type=cache,target=/root/.cache/uv \
-    uv venv ${VENV_PL} --python 3.12.7 \
- && uv pip install --python ${VENV_PL} -r requirements_pl.txt
-
-COPY . .
-
-ENV PORT=50051 \
-    PYTHONDONTWRITEBYTECODE=1 \
-    PYTHONUNBUFFERED=1
+```sh
+docker compose -f docker-compose-pl.yml run --build --rm pipeline_training
 ```
 
-**`requirements_pl.txt`**:
-```
-aigear==0.1.0
-numpy==2.4.2
-scikit_learn==1.8.0
-```
+Start the model service and follow its logs.
 
-**`Dockerfile.ms`** (model service — gRPC server) follows the same pattern using `requirements_ms.txt`, with `VENV_MS=${VENV_BASE}/ms` matching `venv_ms` in `env.json`.
-
-Build both images:
-
-```bash
-# Build both images locally (no push)
-aigear-image --create --all
+```sh
+docker compose -f docker-compose-ms.yml up --build -d
+docker compose -f docker-compose-ms.yml logs -f model_service
 ```
 
-> **Local build:** Make sure `gcs_switch = False` in `src/pipelines/common/constant.py`. When running locally, files are stored under `asset/` instead of GCS.
+Wait for `All prediction workers ready`, then press Ctrl+C to stop following logs. The service keeps running. Training and serving share the complete `asset/` tree, including `.aigear-local/`, through the generated project mounts at `/pl` and `/ms`. Keep this tree for section 5.
 
----
+### Test the local service
 
-## 7. Run Pipeline Steps Locally
-
-Run docker compose to test the pipeline and model service in a containerized environment.
-
-By default, `docker-compose-pl.yml` builds a fresh image from `Dockerfile.pl` on every run. If you already built the image in Step 6, you can reuse it by commenting out the `build:` block and uncommenting the `image:` line in `docker-compose-pl.yml`:
-
-```yaml
-services:
-  pipeline_training:
-    # build:
-    #   context: .
-    #   dockerfile: Dockerfile.pl
-    image: asia-northeast1-docker.pkg.dev/YOUR_GCP_PROJECT_ID/test-sklearn-pipeline-images/test-sklearn:latest
-```
-
-Use the exact pipeline image path printed by Step 6, derived from `env.json` (`gcp_project_id`, `repository_name`, `pl_image_name`, and `image_tag`). Aigear does not add a `pl_test:latest` alias. This skips the rebuild and speeds up startup.
-
-```bash
-# Run the training pipeline (fetch_data → preprocessing → training)
-docker compose -f docker-compose-pl.yml up -d
-# Follow the logs to watch progress
-docker compose -f docker-compose-pl.yml logs -f
-
-# Run the gRPC model service
-docker compose -f docker-compose-ms.yml up -d
-```
-
-The gRPC server is now reachable at `localhost:50051`. Send a prediction request using any gRPC client with a payload like:
-
-```json
-{ "features": [17.99, 10.38, 122.8, 1001.0, 0.1184, ...] }
-```
-
-Alternatively, use the ready-made script provided in the example project: `example/aigear_sklearn_pipeline/req.py`
-
-`req.py` connects to `localhost:50051` via the aigear gRPC stub and sends a sample feature vector:
+Save the following as `req.py` in the project root, alongside `env.json`. It sends all 30 features in dataset order.
 
 ```python
-import grpc
+import argparse
+
 from aigear.service.grpc.protos import grpc_pb2
-from aigear.service.grpc.protos import grpc_pb2_grpc
+from aigear.service.grpc.round_robin import RoundRobinClient
 from google.protobuf.struct_pb2 import Struct
 
-features = [
-    14.25, 19.50, 92.30, 630.0, 0.098, 0.110, 0.095, 0.055, 0.180, 0.062,
-    0.320, 1.250, 2.500, 30.0, 0.0065, 0.025, 0.030, 0.012, 0.020, 0.0038,
-    16.20, 25.00, 105.0, 760.0, 0.130, 0.260, 0.280, 0.120, 0.290, 0.085
-]
 
-channel = grpc.insecure_channel("localhost:50051")
-stub = grpc_pb2_grpc.MLStub(channel)
+def predict(host="localhost", count=1):
+    features = [
+        14.25, 19.50, 92.30, 630.0, 0.098, 0.110, 0.095, 0.055, 0.180, 0.062,
+        0.320, 1.250, 2.500, 30.0, 0.0065, 0.025, 0.030, 0.012, 0.020, 0.0038,
+        16.20, 25.00, 105.0, 760.0, 0.130, 0.260, 0.280, 0.120, 0.290, 0.085
+    ]
 
-payload = Struct()
-payload.update({"features": features})
-request = grpc_pb2.MLRequest(request=payload)
+    payload = Struct()
+    payload.update({"features": features})
+    request = grpc_pb2.MLRequest(request=payload)
+    with RoundRobinClient(host) as client:
+        for _ in range(count):
+            response = client.predict(request, timeout=5)
+            print("Model prediction results:", response)
 
-response = stub.Predict(request)
-print("Model prediction results:", response)
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--host", default="localhost",
+                        help="In-cluster: aigear-sklearn-pipeline-logistic-regression-service-rr")
+    parser.add_argument("--count", type=int, default=1)
+    args = parser.parse_args()
+    predict(args.host, args.count)
+
 ```
 
----
+Run the client from the host.
 
-## 8. Deploy the gRPC Model Service to kubernetes
-### Local Kubernetes (Docker Desktop)
-Before deploying to GKE, validate the Kubernetes deployment locally using **Docker Desktop's built-in Kubernetes**. Enable it via **Settings → Kubernetes → Enable Kubernetes**.
-
-> **Tip:** Docker Desktop uses **kubeadm** to provision its local cluster and shares the same Docker daemon as the host. This means any image built with `docker build` (or `aigear-image --create --all`) is immediately available to the cluster — no registry push required. `imagePullPolicy: Never` is set automatically for local deployments to enforce this behaviour.
-
-**Prerequisites**
-
-- Build the local model service Docker image: `aigear-image --create --dockerfile_path Dockerfile.ms` (or build both with `--create --all` as in Step 6)
-- Run the training pipeline with `gcs_switch = False` (Step 7) so model files are written to `asset/`
-- Verify the `image:` field in `grpc_deployment_local.yaml` matches the image name built in Step 6. Since `imagePullPolicy: Never`, Kubernetes will only look for the image locally — the name must match exactly:
-
-  ```yaml
-  image: asia-northeast1-docker.pkg.dev/<your-project>/test-sklearn-pipeline-images/test-sklearn-model-service:latest
-  ```
-
-**Deploy**
-
-```bash
-aigear-model --version logistic_regression --local --deploy
+```sh
+python req.py
 ```
 
-This command generates `grpc_deployment_local.yaml` (if it does not yet exist), switches kubectl context to `docker-desktop`, and applies the manifest. The local `asset/` directory is automatically mounted into the pod at `/ms/asset`, so no GCS connection is required.
+Expect a single class value, 0 or 1, under `number_value`. The host exposes 50051. Probe port 50052 is internal to the container. Stop Compose before exposing the same prediction port through local Kubernetes.
 
-**Verify**
-
-Check the pod logs (replace the pod suffix with the actual value from `kubectl get pods`):
-
-```bash
-kubectl logs aigear-sklearn-pipeline-logistic-regression-service-<pod-suffix>
-```
-
-Check the external IP (Docker Desktop assigns `localhost`):
-
-```bash
-kubectl get service aigear-sklearn-pipeline-logistic-regression-service
-```
-
-The gRPC server is reachable at `localhost:50051` once `EXTERNAL-IP` shows `localhost`.
-
-**Delete**
-
-```bash
-aigear-model --version logistic_regression --local --delete
-```
-
----
-
-## 9. Generate GKE Deployment YAML
-
-If you plan to deploy the model service to GKE (staging or production), generate the Kubernetes deployment YAML files **before** building and pushing the images. The YAML files are copied into the Docker image during the build, so the deployment manifest is always co-versioned with the model code.
-
-```bash
-# Generate for each target environment
-aigear-model --version logistic_regression --local --yaml
-aigear-model --version logistic_regression --staging --yaml
-aigear-model --version logistic_regression --production --yaml
-```
-
-This generates YAML files under the model service directory:
-
-```text
-src/pipelines/logistic_regression/model_service/
-├── grpc_deployment_local.yaml
-├── grpc_deployment_staging.yaml
-└── grpc_deployment_production.yaml
-```
-
-`--yaml` always overwrites the existing file. To regenerate with different ports or replicas, pass `--service_ports` / `--replicas` / `--port` — these trigger an overwrite automatically.
-
-> **Why bake it into the image?** For the scheduled model service step, the VM pulls the service image, uses `docker create` and `docker cp` to extract the YAML, obtains GKE credentials, and runs `kubectl apply` directly on the VM. It does not start the gRPC container there. Kubernetes starts the model container using the manifest's `aigear-task grpc` command. If the YAML is absent from the image, extraction fails and subsequent scheduled steps are cancelled.
-
----
-
-## 10. Push Images to Artifact Registry
-
-Once the pipeline has been validated locally and the YAML files have been generated (Step 9), push the images to GCP Artifact Registry:
-
-```bash
-aigear-image --create --push --all
-```
-
-> **Before pushing to GCP:** Make sure `gcs_switch = True` in `src/pipelines/common/constant.py`. Pipeline steps running on GCP need to read and write files via GCS.
-
----
-
-## 11. Schedule on GCP
-
-Once the pipeline has been validated end-to-end, create a Cloud Scheduler job to run all steps automatically every Sunday at 21:45 JST (as configured in `env.json`):
-
-```bash
-aigear-scheduler --create --version logistic_regression --step_names fetch_data,preprocessing,training,model_service
-```
-
-After creation, go to [Cloud Scheduler](https://console.cloud.google.com/cloudscheduler) in the GCP Console to manually trigger an immediate run and confirm everything works in production.
-
-The queue runs in the specified order. A failed step stops execution and cancels the remaining steps. Inspect the result with `aigear-logs --version logistic_regression --run-date YYYY-MM-DD`, then `aigear-logs --run-id RUN_ID`. The concise output shows `FAILED` / `CANCELLED` and captured failure details; see the [troubleshooting guide](troubleshooting-logs.md).
-
----
-
-## 12. End-to-End Command Reference
-
-```bash
-cd example/aigear_sklearn_pipeline
-
-# ── Step 2: Configure env.json ────────────────────────────────────────────────
-cp env.sample.json env.json
-# Edit env.json: set gcp_project_id, bucket_name, etc.
-
-# ── Step 3: Generate typed config schema ──────────────────────────────────────
-aigear-env-schema --generate
-
-# ── Step 4: Provision infrastructure (owner-level access required) ────────────
-aigear-infra --create
-
-# ── Step 5: Implement pipeline code ───────────────────────────────────────────
-# Fill in src/pipelines/logistic_regression/{fetch_data,preprocessing,training,model_service}/
-
-# ── Step 6: Build Docker images locally ───────────────────────────────────────
-# Requires: gcs_switch = False in src/pipelines/common/constant.py
-aigear-image --create --all
-
-# ── Step 7: Run pipeline and model service locally (Docker Compose) ───────────
-# Option A (default): build fresh image from Dockerfile on every run
-docker compose -f docker-compose-pl.yml up -d
-docker compose -f docker-compose-ms.yml up -d
-
-# Option B: reuse the image built in Step 6
-# → In docker-compose-pl.yml, comment out build: and uncomment image:
-# docker compose -f docker-compose-pl.yml up -d
-
-# Tear down
-docker compose -f docker-compose-pl.yml down
+```sh
 docker compose -f docker-compose-ms.yml down
-
-# ── Step 8: Deploy gRPC model service to local Kubernetes (Docker Desktop) ────
-# Requires: image from Step 6, gcs_switch = False (model files in asset/)
-aigear-model --version logistic_regression --local --deploy
-
-# Verify
-kubectl get service aigear-sklearn-pipeline-logistic-regression-service
-kubectl logs aigear-sklearn-pipeline-logistic-regression-service-<pod-suffix>
-
-# Delete
-aigear-model --version logistic_regression --local --delete
-
-# ── Step 9: Generate GKE deployment YAML (required before pushing) ────────────
-aigear-model --version logistic_regression --local --yaml
-aigear-model --version logistic_regression --staging --yaml
-aigear-model --version logistic_regression --production --yaml
-
-# ── Step 10: Push images to Artifact Registry (YAML baked in) ─────────────────
-# Requires: gcs_switch = True in src/pipelines/common/constant.py
-aigear-image --create --push --all
-
-# ── Step 11: Schedule recurring pipeline runs on GCP ──────────────────────────
-aigear-scheduler --create \
-    --version logistic_regression \
-    --step_names fetch_data,preprocessing,training,model_service
 ```
+
+## 5. Deploy to Docker Desktop Kubernetes
+
+### Set up local infrastructure
+
+Install [Docker Desktop](https://docs.docker.com/desktop/) if needed. In Docker Desktop, [enable Kubernetes](https://docs.docker.com/desktop/features/kubernetes/) and wait for the cluster to start. If `kubectl` is missing from your PATH, [install the Kubernetes CLI](https://kubernetes.io/docs/tasks/tools/).
+
+Verify that Docker is running and the local cluster is ready.
+
+```sh
+docker version
+kubectl --context docker-desktop get nodes
+```
+
+Check that Docker reports a server version and the Kubernetes nodes show `Ready`. Skip `aigear-infra --create` for this section. It provisions GCP resources for section 6.
+
+### Build and deploy the model
+
+Keep `aigear.gcp.bucket.on` set to `false`. Set `aigear.gcp.gcp_project_id` to a lowercase placeholder such as `tutorial-local` for the local image tag. No registry push is needed. Generate YAML and build the image from the same project root used for training.
+
+```sh
+aigear-model --version logistic_regression --local --yaml
+aigear-image --create --dockerfile_path Dockerfile.ms
+aigear-model --version logistic_regression --local --deploy
+kubectl rollout status "deployment/aigear-sklearn-pipeline-logistic-regression-service"
+kubectl get service "aigear-sklearn-pipeline-logistic-regression-service" "aigear-sklearn-pipeline-logistic-regression-service-rr"
+kubectl get endpointslices -l "kubernetes.io/service-name=aigear-sklearn-pipeline-logistic-regression-service-rr"
+```
+
+The generated manifest uses `imagePullPolicy: Never`. Confirm the cluster can see that exact local tag and the host `asset/` path mounted at `/ms/asset`. The local deploy command switches kubectl to `docker-desktop`.
+
+Both probes in the sklearn configuration use gRPC Health on 50052. The ordinary Service and the headless `-rr` Service route predictions on 50051. To exercise per-Pod routing, use more than one Ready replica and run a long-lived client inside the cluster. See [prediction and routing checks](troubleshooting-logs.md#verify-sklearn-serving).
+
+### Test and remove the deployment
+
+Once the ordinary Service shows `localhost` under `EXTERNAL-IP`, run the `req.py` script from section 4 on the host, from the project root.
+
+```sh
+python req.py
+```
+
+Check that `Model prediction results:` contains a single class value (`0` or `1`). When you finish testing, delete the local deployment.
+
+```sh
+aigear-model --version logistic_regression --local --delete
+```
+
+## 6. Schedule a staging run on GCP
+
+These steps create or change cloud resources and may incur charges. Use an isolated staging project with the required permissions. Configure `gcloud`, `kubectl` and application credentials for the intended project. Review `env.json` before provisioning.
+
+### Configure staging infrastructure
+
+Save a private copy of your local `env.json`. In the [sklearn configuration](configuration.md#4-complete-envjson-example), set the top-level `environment` to `"staging"`. Update the following settings under `aigear.gcp` from the project root.
+
+| Setting | Value for this test |
+| --- | --- |
+| `gcp_project_id`, `location` | Use the isolated project ID and region. The CLI can switch the active `gcloud` project to this ID. |
+| `bucket.on` | Set to `true`. Give `bucket.train_bucket.bucket_name` and `bucket.release_bucket.bucket_name` distinct, globally unique names. |
+| `iam.on`, `artifacts.on` | Set both to `true`. Choose a dedicated `iam.account_name` and `artifacts.repository_name`. Set `artifacts.pl_image_name`, `artifacts.ms_image_name` and a test-specific `artifacts.image_tag`. |
+| `pub_sub.on`, `cloud_function.on` | Set both to `true` so Aigear connects the topic to the function through Eventarc. Choose a dedicated `pub_sub.topic_name` and `cloud_function.function_name`. |
+| `kubernetes.on` | Set to `true`. Choose a dedicated `kubernetes.cluster_name` and review the node counts. |
+| `pre_vm_image.on` | Set to `true` to provision worker images in a fresh project. Leave it `false` if the required [VM images](configuration.md#214-pre-built-vm-image-pre_vm_image) already exist. |
+| `cloud_build.on`, `kms.on` | Leave both `false` for this tutorial. You will build and push the images locally. |
+
+Under `pipelines.logistic_regression.scheduler`, choose a unique `name` and check `schedule` and `time_zone` to avoid an unexpected run during testing.
+
+### Create and verify infrastructure
+
+Run the following checks before provisioning. Confirm the active account and review any existing resources. Resolve name collisions before continuing. Keep the staging configuration for cleanup.
+
+```sh
+gcloud auth list
+aigear-infra --status
+```
+
+```sh
+aigear-infra --create
+aigear-infra --status
+```
+
+Check the [creation summary](cli-reference.md#aigear-infra) for failures. Confirm that both buckets, the service account, repository, cluster, topic, function and Eventarc trigger exist before scheduling. For an existing Function, follow the [source redeployment procedure](troubleshooting-logs.md#redeploy-existing-cloud-function-source).
+
+### Build images and schedule the run
+
+For the external IP test below, keep `pipelines.logistic_regression.model_service.grpc.service_type` at its default, `LoadBalancer`. A `ClusterIP` Service has no external IP. Restrict access to your test client and use only the sample data with this plaintext gRPC client.
+
+Use the same `aigear` version for the CLI and both images. Rebuild both images after switching storage. Protect access to images containing `env.json`. Generate the staging manifest **before** building the MS image. The deployment VM extracts it from the image. Back up custom changes before using `--yaml`.
+
+```sh
+aigear-model --version logistic_regression --staging --yaml
+aigear-image --create --all --push
+```
+
+Confirm both images were built and pushed successfully before creating the job.
+
+```sh
+aigear-scheduler --create --version logistic_regression --scope full --step_names fetch_data,preprocessing,training,model_service --env staging
+aigear-scheduler --status --version logistic_regression
+```
+
+For an existing job, use `--update` with the same version, scope, steps and environment. Verify the stored image references, train and release buckets, topic and time zone. When ready to start an immediate run, use the commands below. A manual run does not verify the cron schedule.
+
+```sh
+aigear-scheduler --run --version logistic_regression
+```
+
+The job starts asynchronously. Repeat the history command until the new run appears. Copy its run ID and replace `RUN_ID` in both commands below.
+
+```sh
+aigear-task history --version logistic_regression --limit 20
+```
+
+```sh
+aigear-task status --version logistic_regression --run-id RUN_ID --json
+aigear-logs --version logistic_regression --run-id RUN_ID --format concise
+```
+
+Repeat the status and log checks until the run finishes. In a full run the deployment guard requires the committed release to belong to this run. It pins the image digest and release operation ID, checks Deployment readiness and rechecks the release. Use the [troubleshooting guide](troubleshooting-logs.md) for incomplete handoffs, uncertain applies and probe failures.
+
+If you need to reproduce a run against a specific dataset, see
+[advanced external input tracking](asset-management.md#advanced-external-input-tracking).
+
+### Get the GKE Service external IP and test predictions
+
+After the full run succeeds, connect `kubectl` to the staging cluster. Replace `CLUSTER_NAME`, `REGION` and `PROJECT_ID` with `kubernetes.cluster_name`, `location` and `gcp_project_id` from `aigear.gcp` in `env.json`.
+
+```sh
+gcloud container clusters get-credentials CLUSTER_NAME --region REGION --project PROJECT_ID
+kubectl rollout status deployment/aigear-sklearn-pipeline-logistic-regression-service
+kubectl get service aigear-sklearn-pipeline-logistic-regression-service
+```
+
+Read the primary Service's `EXTERNAL-IP` column. If it shows `<pending>`, repeat the last command until an IPv4 address appears. The headless `-rr` Service is for in-cluster discovery.
+
+From the project root, run the `req.py` from section 4. Replace `EXTERNAL_IP` with that address alone. The client adds port `50051` automatically.
+
+```sh
+python req.py --host EXTERNAL_IP --count 3
+```
+
+Expect three `Model prediction results:` responses, each containing a single class value (`0` or `1`). The script sends the same sample each time. It prints predictions only. See [prediction and routing checks](troubleshooting-logs.md#verify-sklearn-serving) for additional verification.
+
+### Remove staging resources after testing
+
+Keep the staging `env.json` and generated manifest in place. Verify the project ID and job name. Delete the tutorial job first to prevent new scheduled runs. `aigear-infra --delete` does not manage Scheduler jobs.
+
+```sh
+aigear-scheduler --delete --version logistic_regression
+aigear-scheduler --status --version logistic_regression
+```
+
+Confirm the job is absent. Wait for any in-flight runs to finish and check for remaining workflow VMs. If the model was deployed, remove its Deployment and Services while the cluster is still available.
+
+```sh
+aigear-model --version logistic_regression --staging --delete
+```
+
+**Only run the next command for resources dedicated to this test.** Deletion targets enabled resources by their configured names, including pre-existing resources. It recursively removes both buckets and their contents, deletes the image repository and GKE cluster, and removes subscriptions on the configured topic. Back up any data you need. If any target is shared, skip bulk deletion and remove only the test resources individually.
+
+```sh
+aigear-infra --delete
+aigear-infra --status
+```
+
+Review the [deletion summary](cli-reference.md#aigear-infra) and confirm the test resources are gone. If cleanup fails, Aigear retains the service account. Resolve the reported failures and recheck the remaining targets before retrying. Check the staging project for leftover VMs, disks and load balancers before restoring your local `env.json` and previous `gcloud` project.

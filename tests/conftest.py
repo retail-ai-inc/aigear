@@ -1,7 +1,16 @@
+import os
 from pathlib import Path
 import tempfile
 
 import pytest
+
+# Keep opt-in integrations out of directory discovery until configured.
+# Their skip markers still protect explicit file invocations.
+collect_ignore = []
+if not os.getenv("AIGEAR_TEST_GCS_BUCKET"):
+    collect_ignore.append("db/test_live_gcs_assets.py")
+if not os.getenv("AIGEAR_TEST_WHEEL"):
+    collect_ignore.append("test_workspace_docker.py")
 
 
 def pytest_configure(config):

@@ -1,190 +1,144 @@
 # Troubleshooting pipeline failures with logs
 
-Use this guide when a scheduled or manual run fails and you need to find **why** using `aigear-logs`, Cloud Logging, or GCE serial output. For command flags, see [CLI Reference — `aigear-logs`](cli-reference.md#aigear-logs).
+## Find the execution
 
----
-
-## Mental model: two failure layers
-
-Aigear runs split into **infrastructure** (Cloud Function, VM, Docker, startup script) and **pipeline** (Python `aigear-task` inside the container).
-
-| Layer | What failed | `log_source` in Cloud Logging | CLI `--log-source` |
-|-------|-------------|-------------------------------|--------------------|
-| **Infrastructure** | GCE insert, image pull/auth, startup script, GKE deploy inside startup | `cloud_function` | `cloud_function` |
-| **Pipeline** | Business step code (`except` in your step module) | `ml_pipeline` | `ml_pipeline` |
-
-**One-line rule**
-
-- The task **never started normally** in the container (image missing, VM, `docker pull`, startup script) → query **`cloud_function`**.
-- The container **is running `aigear-task`** and a Python step raised → query **`ml_pipeline`** first; use **`all`** if you are unsure or the run exited non-zero from startup (startup may still publish a VM `fatal_error` that appears on the CF side).
-
----
-
-## Log source decision table
-
-| What you want to investigate | Preferred `--log-source` | Typical `event` / fields | Notes |
-|------------------------------|--------------------------|--------------------------|-------|
-| VM creation failed (GCE insert) | `cloud_function` | `vm_creation_failed` | Written only by Cloud Function; VM never started |
-| Docker pull / registry auth / startup script | `cloud_function` | **`vm_step_failed`** + `exit_code`, `docker_image` | VM `fatal_error` → Pub/Sub → CF |
-| GKE deploy failed inside startup | `cloud_function` | **`vm_step_failed`**, `exit_code=deploy_failed` | Same path as Docker/startup failures |
-| Python step exception in container | `ml_pipeline`, then `cloud_function` | `pipeline_step_failed`; terminal `vm_step_failed` with `exit_code=pipeline_failed` | Updated startup scripts also capture the failed command's output tail |
-| Steps not executed after a failure | `cloud_function` | `pipeline_step_cancelled`, `failed_step`, `detail` | Concise output shows `CANCELLED` |
-| Not sure / run already finished | **`all`** | Both sides | Non-zero step exit can still produce CF-side failure logs via startup `fatal_error` |
-
----
-
-## Same name, different meaning: `pipeline_step_failed`
-
-Historically, Cloud Function logged VM/orchestration failures as **`pipeline_step_failed`**, while the VM lifecycle logger used the **same event name** for real step failures. Filtering by `event` alone is ambiguous.
-
-**After logging contract rollout (current code)**
-
-| `event` | `log_source` | Meaning |
-|---------|--------------|---------|
-| **`vm_step_failed`** | `cloud_function` | VM command failure: Docker, startup, deploy, or a nonzero pipeline container exit (`exit_code=pipeline_failed`) |
-| **`pipeline_step_failed`** | `ml_pipeline` | Container: business step failed |
-| `vm_creation_failed` | `cloud_function` | CF could not create the VM |
-| `task_validation_failed` / `pipeline_command_build_failed` | `cloud_function` | Task rejected before VM creation |
-| `pipeline_step_cancelled` | `cloud_function` | Remaining task stopped after an earlier step failed |
-
-**Legacy deployments (older Cloud Function)**
-
-| `event` | `log_source` | Meaning |
-|---------|--------------|---------|
-| `pipeline_step_failed` | **`cloud_function`** | Infrastructure failure (same as today’s `vm_step_failed`) |
-| `pipeline_step_failed` | `ml_pipeline` | Step failure (unchanged) |
-
-`aigear-logs` discover and query accept **both** `vm_step_failed` and legacy `pipeline_step_failed` with `log_source=cloud_function`. Always pair **`event` + `log_source`** (or use `--log-source`) when building Console filters.
-
----
-
-## Command templates
-
-Run from the project directory with `env.json` / GCP auth configured.
-
-**Discover runs for a calendar day** (scheduler timezone; converted to UTC internally):
+Start with the configured project and scheduler time zone. For example, a Tokyo Run that starts just before midnight belongs to the earlier date, even if training finishes the next morning.
 
 ```bash
-aigear-logs --version <pipeline_version> --run-date <YYYY-MM-DD> --discovery-limit 2000
+aigear-logs --version logistic_regression --run-date YYYY-MM-DD --time-zone Asia/Tokyo
+aigear-task history --version logistic_regression --limit 20
+aigear-logs --version logistic_regression --run-id RUN_ID --format concise
+aigear-logs --version logistic_regression --run-id RUN_ID --format json
+aigear-task status --version logistic_regression --run-id RUN_ID --json
 ```
 
-**Query by `run_id`**
+Discovery searches both Run events and VM or step events in the half-open local day. It merges results by project, version and Run ID. The start timestamp determines the date. Actual event time determines the last event. If all start-day logs are missing, a terminal event on the next day may be the only evidence. Use history or the Run ID directly.
+
+When a query reaches its limit, increase `--discovery-limit` for discovery or `--limit` for details. Requery running or incomplete results directly. Discovery always reads Cloud Logging. Detail cache keys include the project, version, Run, filters and limit.
+
+## Read the timeline
+
+| Status | Evidence | Next check |
+|---|---|---|
+| PENDING | Requested, with no evidence that the step has begun | Check the preceding commit and callback |
+| UNKNOWN | VM creation only, an unconfirmed result or incomplete evidence | Check the exact Run and dispatch receipt |
+| RUNNING | The worker reported a start after claiming the attempt | Check the active attempt and its latest event |
+| OK | A confirmed finish or explicit commit | Check the snapshot, Release or service separately |
+| FAILED | Explicit failure evidence | Keep the first specific error and its failure stage |
+| CANCELLED | Explicit cancellation | Trace the earlier failure |
+
+A successful Run alone cannot prove a step outside its committed prefix. The CLI can supplement incomplete or conflicting events from an exact summary, then a matching current workspace. It reads the selected training bucket without listing history, querying Compute Engine or attempting recovery. With insufficient permissions it keeps the available log evidence and reports the gap. For ambiguous projects or versions, inspect the separate groups and provide `--version` with the matching project configuration.
+
+## Locate the failure
 
 ```bash
-# Quick step pass/fail (default: timeline; merges cloud_function + ml_pipeline)
-aigear-logs --run-id <run_id>
-
-# All steps, raw JSON
-aigear-logs --run-id <run_id> --format full --limit 500
-
-# Single step — timeline (default) or raw JSON
-aigear-logs --run-id <run_id> --step training
-aigear-logs --run-id <run_id> --format full --step training --limit 500
-
-# Infrastructure / Docker / VM / startup (raw JSON)
-aigear-logs --run-id <run_id> --format full --log-source cloud_function --limit 500
-
-# Container step code (raw JSON)
-aigear-logs --run-id <run_id> --format full --log-source ml_pipeline --limit 500
-
-# Both sections in one invocation (requires --format full)
-aigear-logs --run-id <run_id> --format full --log-source all --limit 500
+aigear-logs --version VERSION --run-id RUN_ID --step training --format full --log-source ml_pipeline
+aigear-logs --version VERSION --run-id RUN_ID --step model_service --format full --log-source native_deployment
+aigear-logs --version VERSION --run-id RUN_ID --format full --log-source cloud_function --limit 500
+aigear-logs --version VERSION --run-id RUN_ID --format full --log-source all
 ```
 
-| What you need | Command |
-|---------------|---------|
-| Which steps succeeded or failed | default (`--format concise`) |
-| Full JSON for every step | `--format full --step all` |
-| Logs for one step only | `--step <name>` |
-| Infra vs container split | `--log-source cloud_function` or `ml_pipeline` |
-| Business `logger.info` in Cloud Logging | `--step <name> --log-source ml_pipeline` after `gcp.logging=true` |
+| Source | Events and interpretation |
+|---|---|
+| `cloud_function` | `run_context_initialized` follows acceptance. `managed_vm_dispatch_failed` records definite failure. `managed_vm_dispatch_unconfirmed` requires checking the insert operation and instance identity. `managed_request_rejected` can occur before any Run exists. |
+| `ml_pipeline` | `pipeline_step_started`, `pipeline_step_finished` and `pipeline_step_failed` carry the step identity. Look for error_type and error_message. Python recovery can also emit Run events. |
+| `native_deployment` | The VM reports the claimed deployment attempt, elapsed time, exit code and failure stage. `pipeline_step_unconfirmed` requires checking the intent and actual resources. |
+| Run events | `managed_run_succeeded` and `managed_run_failed` report execution outcome, requested and committed steps and archive_status. An archive_pending result calls for archive repair. |
 
-**Refresh local cache** (e.g. you queried mid-run, or first query returned nothing before logs landed):
+For a training exception, retain the earliest specific Python error even when a later infrastructure event reports a generic container exit. With `gcp.logging=false` lifecycle delivery still runs for workers with a project and Run context. Set the flag to true for individual Python task messages. The optional `emit_step_result(ctx, result)` can provide metrics.
 
-```bash
-aigear-logs --clear-cache
-# then re-run the --run-id query
+For deployment failures, distinguish YAML extraction, cluster credentials, manifest parsing, apply and guard commit. For an uncertain apply, use the [deployment verification procedure](#recover-an-interrupted-run). Check all resources and Pod image identities, then check readiness and make a prediction. Avoid rerunning the deployment to repair a log gap.
+
+## Recover an interrupted run
+
+Start with `aigear-task status --version VERSION --run-id RUN_ID --json`. Check `phase`, `committed_steps`, `allowed_actions`, `blockers` and `evidence`. Use the same project and workspace as the original run. A stopped process or VM must be verified before taking over. Keep ownership records intact.
+
+| Observation | Next action |
+| --- | --- |
+| All requested steps committed, finalization interrupted, or terminal history missing | Preview `recover`. It can finish a known outcome or repair the archive. |
+| An incomplete run has no safe continuation | Review `result_if_applied` before accepting recovery. Closing an incomplete run can record failure. Start a new batch to retrain. |
+| `handoff_pending` after a committed cloud step | Check the stopped VM identity, queued steps, pinned images, immutable inputs and output generations. Preview `resume` only when allowed. |
+| Local step interrupted during execution | Continuation needs the original revision and inputs. Replaying an unfinished step additionally requires an eligible `managed_pure` step. There is no generic model checkpoint restart. |
+| `unresolved_external_write` with a deployment intent | Verify the existing deployment as described below. Avoid repeating an uncertain apply. |
+| Pending delivery operation | Use [delivery status and resume](asset-management.md#diagnose-a-failed-delivery) with the delivery operation ID. |
+
+Choose **one** of these previews based on the observed state.
+
+```sh
+aigear-task recover --version VERSION --run-id RUN_ID --dry-run --json
+aigear-task resume --version VERSION --run-id RUN_ID --dry-run --json
+aigear-task recover --version VERSION --run-id RUN_ID --verify-deployment --dry-run --json
 ```
 
-Empty query results are **not** cached; you should not need `--clear-cache` only because the first fetch was empty after the run completed.
+For an uncertain deployment, verify the original VM has stopped. Check cluster, namespace, object identities, Run and attempt annotations, Deployment generation, image digest, release and Ready Pods. `--verify-deployment` reconciles matching resources without applying YAML. Partial evidence or missing permissions require investigation.
 
-## Failure details and cancelled steps
+Review the preview and replace `--dry-run` with `--apply --plan-id PLAN_ID` on that same command. Keep `--verify-deployment` if used. Refresh the preview if state changes. Recheck status after applying.
 
-`aigear-task workflow` exits with code 1 when configuration lookup, module loading, or step execution fails. The VM startup script treats a nonzero container exit as terminal, publishes the failure, and deletes the VM instead of starting the next task. Cloud Function also stops the queue on task validation, command construction, or VM creation failures. Remaining tasks produce `pipeline_step_cancelled` with their run context, `failed_step`, and a readable reason.
+`aigear-task inspect --version VERSION --json` checks the current run once. An external scheduler can invoke it with `--apply` only when `runtime.auto_recover` is explicitly true. Automatic actions cover archive repair, deterministic finalization and an eligible cloud handoff after a verified stop. A failed training function, uncertain external write or deployment does not get replayed automatically. Nonterminal attempts back off and have a three-attempt, one-hour budget.
 
-The concise timeline shows failed and cancelled rows separately. A later CF `vm_step_failed` report with `exit_code=pipeline_failed` preserves the original Python failure summary. The **Failure details** section displays captured multiline errors and removes duplicate messages. Relevant fields are:
+## Verify sklearn serving
 
-| Field | Meaning |
-|-------|---------|
-| `failure_stage` | Failed command stage, such as `registry_auth`, `docker_pull`, `pipeline_step`, `deployment_yaml_extract`, `gke_get_credentials`, or `kubectl_apply` |
-| `command_exit_code` | Numeric exit code of the failed command |
-| `error_message` | Last 8192 bytes of combined command output; a fallback message is used when output is empty |
-| `error_output_truncated` | True when earlier output was omitted; concise output includes a truncation notice |
+The [tutorial configuration](configuration.md#4-complete-envjson-example) uses
+port 50052 for startup and readiness probes and port 50051 for predictions.
+The default scaffold shares port 50051 for both. Check the generated YAML
+before diagnosing a failed probe.
 
-These fields require the updated Cloud Function startup script. They apply to newly created VMs; redeployment does not replace a script on an already running VM. Older failures may only have a summary. The complete successful command stream and output beyond the captured tail remain serial-console data unless business logging is enabled.
+| Symptom | What to verify |
+| --- | --- |
+| Health succeeds but predictions fail | Send the [30-feature request](tutorial.md#4-train-and-serve-locally). Compare the result with the same fitted scaler and classifier. Health only reports worker readiness. |
+| Predictions still use the previous release | Compare the `aigear-release-id` response trailer with the published manifest's `operation_id`. Check the rollout and the release loaded by each Pod. Local snapshots can lack this trailer. |
+| One replica receives all traffic | Check that `round_robin` is enabled, multiple Pods are Ready and the client uses the headless `-rr` Service. |
+| A new replica receives no requests | Check the Ready addresses in the Service's EndpointSlices, DNS resolution inside the client Pod and network access to the prediction port. |
 
----
+To inspect a rollout, use the following commands in the deployment namespace.
+Adjust the service name for your project.
 
-## Step failures when `gcp.logging=false`
+```sh
+service=aigear-sklearn-pipeline-logistic-regression-service
+kubectl rollout status "deployment/$service"
+kubectl get endpointslices -l "kubernetes.io/service-name=$service-rr" -o yaml
+```
 
-| Source | What you get |
-|--------|----------------|
-| `ml_pipeline` lifecycle | `pipeline_step_failed` with `error_message` / `error_type` (truncated) |
-| Per-module `logger.error` | Not sent as individual Cloud Logging entries; remains on stdout |
-| Failed command output | Updated startup scripts include its last 8192 bytes in the CF `vm_step_failed` payload |
-| Complete command stream | GCE **serial port** output (see below) |
+For an in-cluster check, keep the tutorial's `request` and replace its
+`with RoundRobinClient(...)` block with the following code. Run it from a
+client in the same namespace. It sends 20 predictions to the service.
 
-`--format concise` shows lifecycle outcomes, cancellation, and captured failure output without `gcp.logging=true`. It does not expose individual business log entries or successful command output. Structured metrics require an optional `pipeline_step_result` from `emit_step_result()`.
+```python
+host = "aigear-sklearn-pipeline-logistic-regression-service-rr"
+with RoundRobinClient(host) as client:
+    for _ in range(20):
+        reply, call = client.predict_with_call(request, timeout=5)
+        trailers = dict(call.trailing_metadata() or ())
+        print(list(reply.response["response"]),
+              trailers.get("aigear-release-id"),
+              trailers.get("aigear-backend-id"))
+```
 
-For individual ERROR lines and `logger.info` metrics in Logging, set `aigear.gcp.logging` to `true`, rebuild the affected image, and query with `--step <name> --log-source ml_pipeline`. Stack traces are available only if the application logs or prints them; the lifecycle error summary does not generate a traceback.
+For per-Pod diagnostics, inject the Pod name into `AIGEAR_GRPC_BACKEND_ID`
+via the Kubernetes Downward API in a test deployment. The server omits the
+backend trailer by default. Keep the client open while scaling. DNS refresh
+defaults to five seconds, and DNS caching or channel startup can delay routing.
 
----
+Enable `idempotent=True` only if duplicate execution is safe. An initial
+`UNAVAILABLE` or `CANCELLED` can then retry once on another Ready endpoint
+within the original deadline. Pass a fresh `attempts=[]` list to each call
+to inspect the address and status of each attempt.
 
-## Cloud Logging Console fallbacks
+## Cloud Logging and VM output
 
-Use when `aigear-logs` is unavailable or you need to inspect raw entries (including legacy text-only CF lines).
+Apply a bounded time range in the intended project. A typical Logs Explorer filter is
 
-| Scenario | Suggested filter |
-|----------|------------------|
-| Run context / `run_id` | `jsonPayload.event="run_context_initialized"` and `jsonPayload.run_id="<run_id>"` |
-| New infra failure | `jsonPayload.event="vm_step_failed"` and `jsonPayload.run_id="<run_id>"` |
-| Legacy infra failure | `jsonPayload.event="pipeline_step_failed"` AND `jsonPayload.log_source="cloud_function"` |
-| Missing Docker image | `jsonPayload.exit_code="docker_image_not_found"` |
-| Old CF stderr text (no `log_source`) | `textPayload:"Pipeline step failed"` |
-| Step failure in container | `jsonPayload.event="pipeline_step_failed"` AND `jsonPayload.log_source="ml_pipeline"` |
+```text
+jsonPayload.pipeline_version="logistic_regression"
+jsonPayload.run_id="RUN_ID"
+(jsonPayload.log_source="cloud_function" OR jsonPayload.log_source="ml_pipeline" OR jsonPayload.log_source="native_deployment")
+```
 
-Restrict by time range and Cloud Function / Cloud Run resource labels for your project.
-
----
-
-## Serial port (not in `aigear-logs`)
-
-The complete startup script and command output remain on the VM **serial console**. Updated startup scripts additionally send the last 8192 bytes of a failed command's stdout/stderr through Pub/Sub to Cloud Logging. Successful output and serial `echo` markers are not automatically uploaded.
-
-1. Open **Compute Engine → VM instances** → select the instance for the run.
-2. **Serial port** (or “Connect to serial console”) — read `docker pull`, startup echoes, and task stdout.
-3. Do **not** treat startup `echo` JSON with `event: vm_startup` as Cloud Logging entries; they are serial-only markers and are not part of the logging contract.
-
-`aigear-logs` only queries **Cloud Logging** API entries.
-
----
-
-## Deployment checklist (before trusting logs)
-
-Complete these after infra or function changes; order matters for consistent behavior.
-
-| Step | Action | Why |
-|------|--------|-----|
-| 1 | Grant **`roles/logging.logWriter`** to the runtime service account(s) used by Cloud Function and VM task | Without it, structured / lifecycle logs never reach Logging |
-| 2 | `aigear-infra --update` | Re-applies Pub/Sub push ack **300s** and min retry **60s** (avoids duplicate CF invocations during long VM create) |
-| 3 | Explicitly [redeploy Cloud Function source](#redeploy-existing-cloud-function-source) | `--create` skips existing source and `--update` does not redeploy it |
-| 4 | `aigear-image --create --push --all` (or specify `--dockerfile_path`) | Includes current task exit behavior and the images referenced by scheduled tasks |
-| 5 | `aigear-logs --clear-cache` once after deploy | Drops stale cached queries from mid-run debugging |
-| 6 | Run [Verification Checklist](cli-reference.md#aigear-logs) items 1–6 | Confirms discover, split sources, and failure payloads |
+For incomplete command diagnostics, check serial output on the matching VM while it is available. Serial output and Cloud Logging have different retention and collection paths. Redact credentials, payloads and signed URLs before sharing any evidence.
 
 ## Redeploy existing Cloud Function source
 
-After installing the Aigear version you intend to deploy, run the following from the project directory with authenticated GCP access and the target configuration selected. It uses the same deploy method as initial provisioning, renders fresh bundled source under `cloud_function/`, and deploys it to the configured function:
+For an authorized rollout, verify the target project, Function, topic and service account before running this command. It writes the bundled source under `cloud_function/` and deploys it. Verify the change in staging before rolling it out to production.
 
 ```bash
 python - <<'PY'
@@ -204,21 +158,4 @@ CloudFunction(
 PY
 ```
 
-On PowerShell, run the Python statements in a Python session instead of using the Bash heredoc wrapper. `aigear-infra --create` creates source only when the function is absent; for an existing function it adjusts timeout and invoker permissions. `--update` tunes Eventarc subscriptions but skips Cloud Function source updates. After redeployment, trigger a new run to verify cancellation and captured command errors.
-
----
-
-## Quick reference: logging contract
-
-| Write path | `log_source` | Must not use |
-|------------|--------------|--------------|
-| Cloud Function `writeCloudFunctionLog` | `cloud_function` | `ml_pipeline`; avoid queryable `console.error` |
-| VM `emit_lifecycle_log` / `Logging.for_task` | `ml_pipeline` | `cloud_function` |
-| Startup script serial `echo` | *(none — not in contract)* | Same values as Logging (`ml_pipeline` / `cloud_function`) |
-
----
-
-## Related documentation
-
-- [CLI Reference — `aigear-logs`](cli-reference.md#aigear-logs) — `--step`, `--format concise`, `--log-source`, cache behavior, verification checklist
-- [CLI Reference — `aigear-infra`](cli-reference.md#aigear-infra) — Eventarc ack/retry defaults
+On PowerShell, run the Python statements in a Python session. Existing Function code requires an explicit rollout. Verify the deployed revision, rendered topic and bundled guard. Read back the Job and trigger it through Scheduler. Compare the start event, committed prefix, terminal event and archived summary.

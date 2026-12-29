@@ -35,7 +35,7 @@ def test_release_reserved_prefixes_and_manifest_collisions(value):
         paths.release_path(value)
 
 
-@pytest.mark.parametrize("value", ["training", "other/file", "feature/manifest.json", "training/a/../file"])
+@pytest.mark.parametrize("value", ["training", "Other/file", "feature/manifest.json", "training/a/../file"])
 def test_artifact_requires_category_and_safe_file(value):
     with pytest.raises(InvalidAssetPath):
         paths.artifact_path(value)
@@ -66,12 +66,12 @@ def test_snapshot_uses_existing_run_id_and_original_start_in_utc():
 
 def test_local_roots_are_separate_and_pure(tmp_path):
     roots = paths.local_asset_roots(tmp_path, "train-bucket", "v1")
-    assert roots.bucket == tmp_path / "asset/buckets/train-bucket"
-    assert roots.cache == tmp_path / "asset/cache/train-bucket/v1"
+    assert roots.bucket == tmp_path / "asset/train-bucket"
+    assert not hasattr(roots, "cache")
     assert not (tmp_path / "asset").exists()
     assert paths.resolve_under(roots.bucket, "running/v1/training/model") == roots.bucket / "running/v1/training/model"
     with pytest.raises(InvalidAssetPath):
-        paths.resolve_under(roots.cache, "../buckets/model")
+        paths.resolve_under(roots.bucket, "../buckets/model")
 
 
 @pytest.mark.parametrize("values", [
@@ -108,7 +108,7 @@ def test_resolved_link_cannot_escape_root(tmp_path):
 
 
 def test_bucket_root_cannot_alias_cache_namespace(tmp_path):
-    buckets = tmp_path / "asset/buckets"
+    buckets = tmp_path / "asset"
     cache = tmp_path / "asset/cache/train/v1"
     buckets.mkdir(parents=True)
     cache.mkdir(parents=True)

@@ -6,7 +6,7 @@ let manifest = request.manifest, generation = '1', sequence = 100n, faulted = fa
 const objects = request.objects;
 const fail = (name) => { if (!faulted && request.fault === name) { faulted = true; throw new Error('response lost: ' + name); } };
 const missing = () => { throw Object.assign(new Error('missing'), { code: 404 }); };
-const store = { bucket: 'train', version: 'v1',
+const store = { bucket: 'train', version: manifest.pipeline_version,
   async read() { return { manifest: structuredClone(manifest), generation }; },
   async write(value, expected) {
     if (expected !== generation) throw Object.assign(new Error('CAS'), { code: 412 });
@@ -45,7 +45,15 @@ const store = { bucket: 'train', version: 'v1',
   } },
 };
 let interrupted = false;
-try { await sealSnapshots(store, manifest); }
-catch (error) { if (!request.fault) throw error; interrupted = true; await sealSnapshots(store, manifest); }
-await sealSnapshots(store, manifest); // an identical terminal retry must be harmless
-process.stdout.write(JSON.stringify({ manifest, objects, copies, interrupted }));
+if (request.requiresPython) {
+  try { await sealSnapshots(store, manifest); }
+  catch (error) {
+    if (!/Python/.test(error.message)) throw error;
+    interrupted = true;
+  }
+} else {
+  try { await sealSnapshots(store, manifest); }
+  catch (error) { if (!request.fault) throw error; interrupted = true; await sealSnapshots(store, manifest); }
+  await sealSnapshots(store, manifest); // an identical terminal retry must be harmless
+}
+process.stdout.write(JSON.stringify({ manifest, objects, copies, interrupted, generation }));

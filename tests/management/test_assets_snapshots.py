@@ -1,10 +1,10 @@
 from datetime import datetime, timezone
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 
 from aigear import Assets
+from tests.runtime_plan import acquire_run
 from aigear.common.asset_context import RunOwnership
 from aigear.common.asset_runtime import workflow_step
 from aigear.management.asset import AssetManagement
@@ -12,46 +12,24 @@ from aigear.management.asset_errors import (ExecutionConflict, InvalidArtifact, 
                                           SnapshotConflict, SnapshotNotFound)
 from aigear.management.asset_paths import snapshot_prefix, manifest_key
 from aigear.management.manifest import SnapshotManifest
-from aigear.management.managed_io import commit_step, fail_step
 
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False)
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    manager = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=True)
     return config, manager, assets
 
 
 def produce(config, manager, name='features', file='x', data=b'data'):
-    with workflow_step('v1', name, config):
+    with workflow_step('v1', name, config, training_step=name):
         manager.get_local_path(file).write_bytes(data)
         manager.upload(file)
-
-
-@contextmanager
-def cloud_step(ownership, name):
-    current = ownership.read()[0].execution
-    e = ownership.prepare_step(current.run_id, current.owner_token, name)
-    with ownership.claim(e.run_id, e.owner_token, name, e.step_attempt_token) as context:
-        try:
-            yield e
-            commit_step(context)
-        except BaseException:
-            fail_step(context)
-            raise
-
-
-def checkpoint_in_cloud(manager, assets):
-    ownership = RunOwnership(manager.bucket_client, 'v1')
-    ownership.acquire('cloud-run', datetime.now(timezone.utc))
-    with cloud_step(ownership, 'features'):
-        manager.get_local_path('x').write_bytes(b'features'); manager.upload('x')
-    with cloud_step(ownership, 'save_features'):
-        first = assets.register()
-    return ownership, first
 
 
 def test_construction_and_import_do_not_access_storage(tmp_path, monkeypatch):
@@ -73,9 +51,9 @@ def test_no_registration_creates_no_snapshot(project):
 def test_register_last_completed_run_is_sealed_idempotent_and_read_only_queries(project, monkeypatch):
     config, manager, assets = project
     produce(config, manager)
-    result = assets.register()
+    result = assets.register_snapshot()
     assert result.sealed and result.committed and result.included_steps == ['features']
-    assert assets.register() == result
+    assert assets.register_snapshot() == result
     def no_write(*args, **kwargs):
         raise AssertionError('query mutated state')
     monkeypatch.setattr(assets._bucket, 'write_json', no_write)
@@ -85,34 +63,34 @@ def test_register_last_completed_run_is_sealed_idempotent_and_read_only_queries(
         assets.get('unknown')
 
 
-def test_cloud_run_two_registrations_append_then_seal(project, monkeypatch):
+def test_cloud_run_registers_after_training_commit(project, monkeypatch):
     config, feature, assets = project
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
     ownership = RunOwnership(feature.bucket_client, 'v1')
-    run = ownership.acquire('cloud-run', datetime.now(timezone.utc))
-    first = None
-    for name in ['preprocessing', 'save_features', 'training', 'save_model']:
+    steps = ["preprocessing", "save_features", "training", "save_model"]
+    run = acquire_run(ownership, 'cloud-run', datetime.now(timezone.utc), steps=steps)
+    for name in steps:
         e = ownership.prepare_step(run.run_id, run.owner_token, name)
         for key, value in dict(AIGEAR_OWNER_TOKEN=e.owner_token, AIGEAR_STEP_ATTEMPT_TOKEN=e.step_attempt_token,
             AIGEAR_RUN_ID=e.run_id, AIGEAR_PIPELINE_VERSION='v1', AIGEAR_STEP_NAME=name, AIGEAR_TRAIN_BUCKET='train').items():
             monkeypatch.setenv(key, value)
-        with workflow_step('v1', name, config):
+        with workflow_step('v1', name, config, expected_steps=steps):
             if name == 'preprocessing':
                 feature.get_local_path('x').write_bytes(b'features'); feature.upload('x')
             elif name == 'training':
                 feature.download('x')
                 model.get_local_path('model').write_bytes(b'model'); model.upload('model')
+            elif name == "save_features":
+                with pytest.raises(InvalidArtifact, match="committed training"):
+                    assets.register_snapshot()
             else:
-                result = assets.register()
-                assert not result.sealed
-                if first is None:
-                    first = result
-                else:
-                    assert result.registered_at == first.registered_at
-                    assert result.included_steps == ['preprocessing', 'training']
+                registered = assets.register_snapshot()
+                assert registered.sealed
+    assert assets.list() == [registered]
     ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token,
                        succeeded=True, seal=assets._seal_run)
-    result = assets.get(run.run_id)
+    result = assets.register_snapshot()
+    assert result == assets.get(run.run_id)
     assert result.sealed and len(assets.list()) == 1
     assert result.sources['training'].producer_run_id == run.run_id
 
@@ -120,7 +98,7 @@ def test_cloud_run_two_registrations_append_then_seal(project, monkeypatch):
 def test_snapshot_validity_independent_of_current_workspace(project):
     config, manager, assets = project
     produce(config, manager)
-    checkpoint = assets.register()
+    checkpoint = assets.register_snapshot()
     produce(config, manager, data=b'changed')
     assert assets.get(checkpoint.run_id).sealed
     _, snapshot = assets._snapshots()[0]
@@ -133,88 +111,63 @@ def test_pending_output_cannot_be_registered(project):
     config, manager, assets = project
     with workflow_step('v1', 'features', config):
         manager.get_local_path('x').write_bytes(b'data'); manager.upload('x')
-        with pytest.raises(InvalidArtifact):
-            assets.register()
+        with pytest.raises(ExecutionConflict):
+            assets.register_snapshot()
     assert assets.list() == []
 
 
 def test_empty_stale_and_failed_workspace_rejects_registration(project):
     config, manager, assets = project
     with pytest.raises(SnapshotNotFound):
-        assets.register()
+        assets.register_snapshot()
     with workflow_step('v1', 'management', config):
         pass
     with pytest.raises(InvalidArtifact):
-        assets.register()
+        assets.register_snapshot()
     produce(config, manager)
     with pytest.raises(RuntimeError):
         with workflow_step('v1', 'features', config):
             raise RuntimeError('failed')
     with pytest.raises(InvalidArtifact):
-        assets.register()
+        assets.register_snapshot()
 
 
 def test_external_call_cannot_impersonate_waiting_run(project):
     config, manager, assets = project
     produce(config, manager)
     ownership = RunOwnership(manager.bucket_client, 'v1')
-    ownership.acquire('another', datetime.now(timezone.utc))
+    acquire_run(ownership, 'another', datetime.now(timezone.utc))
     with pytest.raises(ExecutionConflict):
-        assets.register()
+        assets.register_snapshot()
 
 
-def test_changed_old_member_rejects_append_and_failed_run_keeps_sealed_checkpoint(project):
+def test_successful_subset_cannot_be_registered(project):
     config, manager, assets = project
-    ownership, first = checkpoint_in_cloud(manager, assets)
-    manager.bucket_client.write_bytes('running/v1/feature/x', b'external')
-    with pytest.raises(SnapshotConflict):
-        with cloud_step(ownership, 'save_model'):
-            assets.register()
-    e = ownership.read()[0].execution
-    ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=False, seal=assets._seal_run)
-    result = assets.get(first.run_id)
-    assert result.sealed and result.included_steps == ['features']
-    assert result.registered_at == first.registered_at
+    with workflow_step('v1', 'features', config, expected_steps=['features', 'training']):
+        manager.get_local_path('x').write_bytes(b'features')
+        manager.upload('x')
+    assert assets._ownership().read()[0].execution.status == 'succeeded'
+    with pytest.raises(InvalidArtifact, match='complete successful'):
+        assets.register_snapshot()
+    assert assets.list() == []
 
 
-def test_append_interruption_keeps_old_members_and_finalization_completes_fixed_pending(project, monkeypatch):
+def test_local_full_pipeline_registers_one_run(project):
+    from aigear.common.asset_runtime import run_local_pipeline
+
     config, manager, assets = project
-    ownership, first = checkpoint_in_cloud(manager, assets)
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    with cloud_step(ownership, 'training'):
-        model.get_local_path('model').write_bytes(b'model'); model.upload('model')
-    original = assets._bucket.copy_blob
-    monkeypatch.setattr(assets._bucket, 'copy_blob', lambda *a, **k: (_ for _ in ()).throw(OSError('copy interrupted')))
-    with pytest.raises(OperationIncomplete):
-        with cloud_step(ownership, 'save_model'):
-            assets.register()
-    assert assets.get(first.run_id).included_steps == ['features']
-    monkeypatch.setattr(assets._bucket, 'copy_blob', original)
-    e = ownership.read()[0].execution
-    ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=False, seal=assets._seal_run)
-    result = assets.get(first.run_id)
-    assert result.sealed and result.included_steps == ['features', 'training']
-    assert result.registered_at == first.registered_at
 
+    def execute(step):
+        if step == 'training':
+            assert manager.download('features').read_bytes() == b'features'
+        manager.get_local_path(step).write_bytes(step.encode())
+        manager.upload(step)
 
-def test_sealing_write_failure_retains_run_until_retry(project, monkeypatch):
-    config, manager, assets = project
-    ownership, first = checkpoint_in_cloud(manager, assets)
-    original = assets._bucket.write_json
-    def interrupted(key, value, **kwargs):
-        if key.startswith('assets/') and value['sealed']:
-            raise OSError('seal interrupted')
-        return original(key, value, **kwargs)
-    monkeypatch.setattr(assets._bucket, 'write_json', interrupted)
-    e = ownership.read()[0].execution
-    with pytest.raises(OperationIncomplete):
-        ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=True, seal=assets._seal_run)
-    assert ownership.read()[0].execution.status == 'finalizing'
-    with pytest.raises(ExecutionConflict):
-        ownership.acquire('next', datetime.now(timezone.utc))
-    monkeypatch.setattr(assets._bucket, 'write_json', original)
-    ownership.finalize(e.run_id, e.owner_token, e.current_step, e.step_attempt_token, succeeded=True, seal=assets._seal_run)
-    assert assets.get(first.run_id).sealed
+    run_local_pipeline('v1', config, ['features', 'training'], execute)
+    snapshot = assets.register_snapshot()
+    assert snapshot.sealed
+    assert set(snapshot.included_steps) == {'features', 'training'}
+    assert {origin.producer_run_id for origin in snapshot.sources.values()} == {snapshot.run_id}
 
 
 def test_timeout_after_copy_reuses_owned_remote_version(project, monkeypatch):
@@ -230,9 +183,9 @@ def test_timeout_after_copy_reuses_owned_remote_version(project, monkeypatch):
         return meta
     monkeypatch.setattr(assets._bucket, 'copy_blob', timeout_once)
     with pytest.raises(OperationIncomplete) as failure:
-        assets.register()
+        assets.register_snapshot()
     assert failure.value.operation_id and failure.value.partial_result
-    result = assets.register()
+    result = assets.register_snapshot()
     assert result.sealed and len(calls) == 1
     assert assets._ownership().read()[0].pending_operation is None
 
@@ -248,9 +201,9 @@ def test_interrupted_target_commit_is_reconciled_without_second_copy(project, mo
         return result
     monkeypatch.setattr(assets._bucket, 'write_json', lost_response)
     with pytest.raises(OperationIncomplete):
-        assets.register()
+        assets.register_snapshot()
     monkeypatch.setattr(assets._bucket, 'write_json', original)
-    assert assets.register().sealed
+    assert assets.register_snapshot().sealed
 
 
 def test_interrupted_registration_preserves_source_and_blocks_new_run(project, monkeypatch):
@@ -258,9 +211,9 @@ def test_interrupted_registration_preserves_source_and_blocks_new_run(project, m
     produce(config, manager)
     monkeypatch.setattr(assets._bucket, 'copy_blob', lambda *a, **k: (_ for _ in ()).throw(OSError('interrupted')))
     with pytest.raises(OperationIncomplete):
-        assets.register()
+        assets.register_snapshot()
     assert manager.bucket_client.read_bytes('running/v1/feature/x') == b'data'
-    assert assets.list()[0].committed is False
+    assert assets.list() == []
     with pytest.raises(ExecutionConflict):
         with workflow_step('v1', 'next', config):
             pass
@@ -276,7 +229,7 @@ def test_source_conflict_aborts_only_owned_candidates_and_releases_operation(pro
         return result
     monkeypatch.setattr(assets._bucket, 'copy_blob', changed_source)
     with pytest.raises(SnapshotConflict):
-        assets.register()
+        assets.register_snapshot()
     assert assets.list() == []
     assert assets._ownership().read()[0].pending_operation is None
     assert manager.bucket_client.read_bytes('running/v1/feature/x') == b'external'
@@ -294,7 +247,7 @@ def test_python_pending_registration_can_be_finished_and_sealed_by_node(project,
     original = assets._bucket.copy_blob
     monkeypatch.setattr(assets._bucket, 'copy_blob', lambda *a, **k: (_ for _ in ()).throw(OSError('interrupted')))
     with pytest.raises(OperationIncomplete):
-        assets.register()
+        assets.register_snapshot()
     monkeypatch.setattr(assets._bucket, 'copy_blob', original)
     manifest = assets._ownership().read()[0]
     objects = {meta.name: dict(generation=meta.generation, metageneration=meta.metageneration, size=str(meta.size),
@@ -313,3 +266,160 @@ def test_python_pending_registration_can_be_finished_and_sealed_by_node(project,
     assert snapshot.registered_at == manifest.pending_operation.started_at
     assert output['copies'] == 1
     assert output['interrupted'] is bool(fault)
+
+def test_step_cleans_own_outputs_before_user_code(project):
+    config, manager, assets = project
+    produce(config, manager, name='upstream', file='input', data=b'input')
+    produce(config, manager, name='features', file='x', data=b'old')
+    manager.bucket_client.write_bytes('running/v1/feature/unmanaged', b'keep')
+
+    with pytest.raises(RuntimeError, match='step failed'):
+        with workflow_step('v1', 'features', config):
+            assert manager.bucket_client.list_metadata('running/v1/feature/x') == []
+            assert manager.download('input').read_bytes() == b'input'
+            assert manager.bucket_client.read_bytes('running/v1/feature/unmanaged') == b'keep'
+            raise RuntimeError('step failed')
+
+    with pytest.raises(InvalidArtifact, match='complete successful'):
+        assets.register_snapshot()
+
+
+def test_pending_registration_cannot_overwrite_newer_progress(project, monkeypatch):
+    config, manager, assets = project
+    produce(config, manager)
+
+    def interrupted(*args, **kwargs):
+        raise OSError('copy interrupted')
+
+    monkeypatch.setattr(assets._bucket, 'copy_blob', interrupted)
+    with pytest.raises(OperationIncomplete):
+        assets.register_snapshot()
+    stale = assets._ownership().read()[0].pending_operation
+    current = stale.model_copy(deep=True)
+    assets._persist_operation(current)
+    with pytest.raises(ExecutionConflict, match='progress changed'):
+        assets._persist_operation(stale)
+    with pytest.raises(ExecutionConflict):
+        assets._clear_operation(stale)
+    assert assets._ownership().read()[0].pending_operation.progress_revision == current.progress_revision
+
+def test_list_and_get_fail_closed_on_concurrent_workspace_generation_change(project, monkeypatch):
+    config, manager, assets = project
+    produce(config, manager)
+    snapshot = assets.register_snapshot()
+    read_bytes = assets._bucket.read_bytes
+    ownership = RunOwnership(manager.bucket_client, 'v1')
+    races = []
+
+    def interleaved_read(key, **kwargs):
+        if key == ownership.key:
+            with ownership.external_read():
+                pass
+            races.append(key)
+        return read_bytes(key, **kwargs)
+
+    monkeypatch.setattr(assets._bucket, 'read_bytes', interleaved_read)
+    with pytest.raises(ExecutionConflict):
+        assets.list()
+    with pytest.raises(ExecutionConflict):
+        assets.get(snapshot.run_id)
+    preview = assets.retire(1, dry_run=True)
+    assert not preview.planned
+    assert [item.reason for item in preview.incomplete] == ['workspace changed during retirement preview']
+    assert races == [ownership.key, ownership.key, ownership.key]
+
+
+@pytest.mark.parametrize("fault", ["copy", "metadata", "sealed"])
+@pytest.mark.parametrize("inline", [False, True])
+def test_active_registration_stopped_recovery(project, monkeypatch, fault, inline):
+    from aigear.common.asset_runtime import run_local_pipeline
+    config, manager, assets = project
+    owner = assets._ownership()
+    bucket_type = type(assets._bucket)
+    method = "copy_blob" if fault == "copy" else "write_json"
+    original = getattr(bucket_type, method)
+    def interrupt(bucket, key, *args, **kwargs):
+        if fault == "copy" or (fault == "metadata" and key.startswith("runtime/registrations/")):
+            raise OSError("interrupted")
+        result = original(bucket, key, *args, **kwargs)
+        if fault == "sealed" and key.startswith("assets/") and key.endswith("manifest.json") and args[0]["sealed"]:
+            raise OSError("lost response")
+        return result
+
+    def execute(name):
+        if name == "training":
+            manager.get_local_path("x").write_bytes(b"trained")
+            manager.upload("x")
+        if inline or name == "register":
+            with monkeypatch.context() as patch:
+                patch.setattr(bucket_type, method, interrupt)
+                assets.register_snapshot(description="test")
+    with pytest.raises(OperationIncomplete):
+        run_local_pipeline("v1", config, ["training", "register"], execute)
+    workspace, _ = owner.read()
+    run = workspace.execution
+    assert workspace.pending_step and workspace.pending_operation and not assets.list()
+    # V2 replacement for recover_stopped: verify stop, rotate ownership, reject stale worker.
+    from aigear.management.pipeline_runtime import PipelineRuntime
+    runtime = PipelineRuntime("v1", config)
+    with pytest.raises(OperationIncomplete):
+        runtime.recover(run.run_id)
+    monkeypatch.setattr("aigear.management.pipeline_runtime.stopped", lambda _: True)
+    preview = runtime.recover(run.run_id)
+    assert "resume" not in preview["allowed_actions"]
+    assert runtime.recover(run.run_id, plan_id=preview["plan_id"])["status"] == "failed"
+    recovered = owner.read()[0].execution
+    assert recovered.terminal_status == "failed"
+    assert recovered.owner_token != run.owner_token
+    with pytest.raises(ExecutionConflict):
+        owner.finalize(run.run_id, run.owner_token, run.current_step, run.step_attempt_token,
+                       succeeded=False, seal=assets._seal_run)
+    assert assets.get(run.run_id).description == "test"
+    if inline:
+        assert owner.read()[0].steps["training"].status == "failed"
+    else:
+        assert assets.register_snapshot() == assets.get(run.run_id)
+
+
+@pytest.mark.parametrize("fingerprint", [None, "fixed"])
+def test_requested_subset_custom_boundary_and_failed_later_task(tmp_path, monkeypatch, fingerprint):
+    from aigear import AssetManager
+    from aigear.common.asset_runtime import run_local_pipeline
+    monkeypatch.chdir(tmp_path)
+    config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id="project",
+        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name="train"))))
+    with AssetManager("v1", project_id="project", bucket_name="train", bucket_on=False) as manager:
+        def execute(name):
+            if name == "fit":
+                model = manager.switch("training")
+                model.get_local_path("x").write_bytes(b"trained")
+                model.upload("x")
+                assert manager.register_snapshot().sealed
+            elif name == "register":
+                manager.register_snapshot()
+            else:
+                raise RuntimeError("evaluation failed")
+        with pytest.raises(RuntimeError, match="evaluation failed"):
+            run_local_pipeline("v1", config, ["fit", "register", "evaluation"], execute, training_step="fit",
+                               expected_steps=["features", "fit", "register", "evaluation"], fingerprint=fingerprint)
+        assert manager.list()[0].included_steps == ["fit"]
+        with pytest.raises(InvalidArtifact):
+            run_local_pipeline("v1", config, ["register"], execute, training_step="fit", fingerprint=fingerprint)
+
+
+def test_registration_does_not_commit_failed_training_or_publish(project):
+    config, feature, assets = project
+    with pytest.raises(RuntimeError, match="post-registration"):
+        with workflow_step("v1", "training", config):
+            feature.get_local_path("x").write_bytes(b"trained")
+            feature.upload("x")
+            snapshot = assets.register_snapshot()
+            assert snapshot.sealed
+            assert not assets._ownership().read()[0].execution.committed_steps
+            raise RuntimeError("post-registration")
+    manifest, _ = assets._ownership().read()
+    assert manifest.execution.status == "failed"
+    assert manifest.execution.committed_steps == [] and not manifest.execution.delivery_operations
+    assert assets.get(snapshot.run_id).sealed and len(assets.list()) == 1
+    member = assets._snapshots()[0][0].name.rsplit("/", 1)[0] + "/feature/x"
+    assert assets._bucket.read_bytes(member) == b"trained"

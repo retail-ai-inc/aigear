@@ -8,6 +8,7 @@ from aigear.common.config import AigearConfig, AppConfig
 from aigear.common.constant import VENV_BASE_DIR
 from aigear.common.image import get_image_path
 from aigear.common.logger import Logging
+from aigear.workspace import validate_workspace
 
 logger = Logging(log_name=__name__).console_logging()
 
@@ -149,9 +150,11 @@ class RegistryImage:
 
 
 
-def _validate_dockerfile_venvs(dockerfile_path: str, is_service: bool) -> None:
+def _validate_dockerfile_venvs(
+    dockerfile_path: str, is_service: bool, build_context: str = "."
+) -> None:
     """
-    Two-stage validation before building a Docker image.
+    Check the standard uv build context and configured virtual environments.
 
     Stage 1 — Base directory:
         Checks that VENV_BASE in the Dockerfile matches VENV_BASE_DIR in
@@ -167,6 +170,13 @@ def _validate_dockerfile_venvs(dockerfile_path: str, is_service: bool) -> None:
     Raises ValueError on the first stage that fails.
     """
     content = Path(dockerfile_path).read_text(encoding="utf-8")
+
+    if re.search(r"--project(?:=|\s+)/uv_env\b", content):
+        validate_workspace(
+            Path(build_context) / "uv_env",
+            dockerfile=content,
+            role="ms" if is_service else "pl",
+        )
 
     # Stage 1: base directory must match constant.py
     expected_base_line = f"VENV_BASE={VENV_BASE_DIR}"
@@ -228,7 +238,7 @@ def create_artifacts_image(
 
     if is_build:
         if dockerfile_path:
-            _validate_dockerfile_venvs(dockerfile_path, is_service)
+            _validate_dockerfile_venvs(dockerfile_path, is_service, build_context)
         result.created = local.build(
             dockerfile_path=dockerfile_path, build_context=build_context
         )

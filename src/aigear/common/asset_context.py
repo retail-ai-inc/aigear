@@ -1,4 +1,4 @@
-"""Internal run/worker ownership protocol; execution entry points opt in in PR-05.
+"""Run and worker ownership protocol.
 
 No lease expiry or lock objects: every transition uses the running manifest CAS.
 Tokens identify capabilities, not log fields. Environment identity alone never
@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 import hashlib
-from contextlib import contextmanager
+from contextlib import contextmanager, ExitStack
 from contextvars import ContextVar
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -52,11 +52,14 @@ class RunOwnership:
         except (PreconditionFailed, VersionMismatch) as exc:
             raise ExecutionConflict("Workspace changed concurrently", phase=phase, cause=exc) from exc
         execution = manifest.execution
-        logger.info("asset_execution_transition", extra={"phase": phase, "pipeline_version": self.pipeline_version,
-                    "run_id": manifest.latest_run_id, "step_name": execution.current_step if execution else None,
-                    "attempt_id": hashlib.sha256(execution.step_attempt_token.encode()).hexdigest()[:12]
-                    if execution and execution.step_attempt_token else None,
-                    "failure_layer": "pipeline" if phase == "failure" else None})
+        try:
+            logger.info("asset_execution_transition", extra={"phase": phase, "pipeline_version": self.pipeline_version,
+                        "run_id": manifest.latest_run_id, "step_name": execution.current_step if execution else None,
+                        "attempt_id": hashlib.sha256(execution.step_attempt_token.encode()).hexdigest()[:12]
+                        if execution and execution.step_attempt_token else None,
+                        "failure_layer": "pipeline" if phase == "failure" else None})
+        except Exception:
+            pass
         return manifest
 
     @staticmethod
@@ -70,23 +73,77 @@ class RunOwnership:
             raise ExecutionConflict("Worker does not match", phase="ownership")
         return execution
 
-    def acquire(self, run_id, started_at):
+    @contextmanager
+    def external_read(self):
+        """Hold a shared reader token for the entire managed read."""
+        token = uuid4().hex
+        try:
+            self._update_reader(token, acquire=True)
+            yield
+        finally:
+            self._update_reader(token, acquire=False)
+
+    def _update_reader(self, token, *, acquire):
+        phase = "read-acquire" if acquire else "read-release"
+        for attempt in range(8):
+            try:
+                manifest, generation = self.read()
+                if acquire:
+                    if (manifest.pending_operation or manifest.pending_step
+                            or (manifest.execution and manifest.execution.status in _OCCUPIED)):
+                        raise ExecutionConflict("Workspace is occupied by a writer", phase=phase)
+                    if token in manifest.reader_tokens:
+                        return
+                    manifest.reader_tokens.append(token)
+                else:
+                    if token not in manifest.reader_tokens:
+                        return
+                    manifest.reader_tokens.remove(token)
+                self._write(manifest, generation, phase)
+                return
+            except ExecutionConflict as exc:
+                if attempt == 7 or not isinstance(exc.cause, (PreconditionFailed, VersionMismatch, ObjectNotFound)):
+                    raise
+
+    def recover_stopped_reader(self, token, *, confirm_stopped):
+        """Release exactly one abandoned reader after confirming it has stopped."""
+        if not confirm_stopped():
+            raise ExecutionConflict("Reader is not confirmed stopped", phase="read-release")
+        self._update_reader(token, acquire=False)
+
+    def acquire(self, run_id, started_at, *, plan, expected_steps, training_step="training"):
         identifier(run_id)
+        if not plan:
+            raise ExecutionConflict("Missing runtime plan", phase="acquire")
         started_at = utc_datetime(started_at)
         manifest, generation = self.read()
+        if manifest.reader_tokens:
+            raise ExecutionConflict("Workspace has active readers", phase="acquire")
         if manifest.pending_operation or manifest.pending_step:
             raise ExecutionConflict("Workspace has pending work", phase="acquire")
         if manifest.execution and manifest.execution.status in _OCCUPIED:
             raise ExecutionConflict("Workspace is occupied", phase="acquire")
+        if manifest.execution and manifest.execution.reference_cleanup:
+            from aigear.management.lineage import drain
+            drain(self)
+            return self.acquire(run_id, started_at, plan=plan, expected_steps=expected_steps,
+                                training_step=training_step)
         if manifest.latest_run_started_at is not None and started_at <= manifest.latest_run_started_at:
             raise ExecutionConflict("Run is older than the replay watermark", phase="acquire")
         if run_id == manifest.latest_run_id:
             raise ExecutionConflict("Run ID has already been used", phase="acquire")
+        if manifest.runtime:
+            from aigear.management.pipeline_runtime import archive
+            archive(self.bucket, manifest)
+        manifest.runtime = plan
         manifest.latest_run_id = manifest.last_run_id = run_id
         manifest.latest_run_started_at = manifest.last_run_started_at = started_at
         manifest.execution = Execution(run_id=run_id, run_started_at=started_at,
-                                       owner_token=uuid4().hex, status="waiting")
-        return self._write(manifest, generation, "acquire").execution
+                                       owner_token=uuid4().hex, status="waiting", training_step=training_step, expected_steps=list(expected_steps))
+        accepted = self._write(manifest, generation, "acquire")
+        from .lifecycle_log import run_event
+        run_event(accepted, "run_context_initialized")
+        return accepted.execution
 
     def prepare_step(self, run_id, owner_token, step):
         """Reserve before creating a VM; redelivery reuses the same attempt/VM.
@@ -96,10 +153,13 @@ class RunOwnership:
         """
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token)
-        if execution.status != "waiting":
+        if execution.status != "waiting" or execution.terminal_status:
             raise ExecutionConflict("Run is not waiting for dispatch", phase="dispatch")
         if step in execution.committed_steps:
             return None
+        remaining = manifest.runtime.requested_steps[len(execution.committed_steps):]
+        if remaining[:1] != [step]:
+            raise ExecutionConflict("Step outside fixed plan", phase="dispatch")
         if execution.current_step is not None:
             if execution.current_step in execution.committed_steps:
                 execution.previous_step_name = execution.current_step
@@ -109,28 +169,38 @@ class RunOwnership:
                 raise ExecutionConflict("Another step is reserved", phase="dispatch")
             else:
                 return execution
+        manifest.runtime.attempt_no += 1
         execution.current_step, execution.step_attempt_token = step, uuid4().hex
         execution.worker_token = None
         return self._write(manifest, generation, "dispatch").execution
 
     @contextmanager
-    def claim(self, run_id, owner_token, step, attempt):
+    def claim(self, run_id, owner_token, step, attempt, *, expected_steps=None):
         """Claim once per process invocation. Context identity cannot be forged by run ID."""
         if _active.get() is not None:
             raise ExecutionConflict("An execution context is already active", phase="claim")
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token, step, attempt)
         if (execution.status != "waiting" or execution.worker_token is not None
-                or step in execution.committed_steps):
+                or execution.terminal_status or step in execution.committed_steps):
             raise ExecutionConflict("Attempt has already been claimed", phase="claim")
+        if expected_steps is not None:
+            expected_steps = list(expected_steps)
+            if execution.expected_steps and execution.expected_steps != expected_steps:
+                raise ExecutionConflict("Pipeline step plan changed", phase="claim")
+            execution.expected_steps = expected_steps
         worker = uuid4().hex
         execution.worker_token, execution.status = worker, "running"
-        manifest.pending_step = PendingStep(run_id=run_id, step_name=step, step_attempt_token=attempt)
+        manifest.pending_step = PendingStep(run_id=run_id, step_name=step, step_attempt_token=attempt,
+                                            reference_intents=execution.retry_references)
+        execution.retry_references = []
         self._write(manifest, generation, "claim")
         context = AssetContext(self, run_id, owner_token, step, attempt, worker)
+        context.keep_latest = execution.keep_latest
         token = _active.set(context)
         try:
-            yield context
+            with context.resources:
+                yield context
         finally:
             _active.reset(token)
 
@@ -142,13 +212,26 @@ class RunOwnership:
         """
         manifest, generation = self.read()
         execution = self._owned(manifest, run_id, owner_token, step, attempt)
+        if execution.retry_references and not succeeded:
+            execution.reference_cleanup.extend(execution.retry_references)
+            execution.retry_references.clear()
+            self._write(manifest, generation, "release-retry-references")
+        if execution.reference_cleanup:
+            from aigear.management.lineage import drain
+            drain(self)
+            manifest, generation = self.read()
+            execution = self._owned(manifest, run_id, owner_token, step, attempt)
         outcome = "succeeded" if succeeded else "failed"
         if execution.status in {"succeeded", "failed"}:
             if execution.status != outcome:
                 raise ExecutionConflict("Terminal outcome changed", phase="finalize")
+            from aigear.management.pipeline_runtime import archive
+            archive(self.bucket, manifest)
             return manifest
         if execution.terminal_status not in {None, outcome}:
             raise ExecutionConflict("Terminal outcome changed", phase="finalize")
+        if succeeded and execution.committed_steps != manifest.runtime.requested_steps:
+            raise ExecutionConflict("Incomplete execution plan", phase="finalize")
         if succeeded and (step not in execution.committed_steps or manifest.pending_step is not None):
             raise ExecutionConflict("Success requires a committed step", phase="finalize")
         if execution.status != "finalizing":
@@ -171,22 +254,14 @@ class RunOwnership:
         if manifest.pending_operation or manifest.pending_step:
             raise OperationIncomplete("Pending work must converge before release", phase="release")
         execution.status = outcome
-        return self._write(manifest, generation, "release")
-
-    def recover_stopped(self, run_id, owner_token, step, attempt, *, confirm_stopped):
-        """Explicit recovery, never timeout takeover. Check outside the CAS write."""
-        manifest, generation = self.read()
-        execution = self._owned(manifest, run_id, owner_token, step, attempt)
-        if execution.status not in {"running", "waiting"} or not confirm_stopped(execution):
-            raise ExecutionConflict("Original execution is not confirmed stopped", phase="recovery")
-        if manifest.pending_step and manifest.pending_step.writes_started:
-            raise OperationIncomplete("Pending writes require reconciliation", phase="recovery")
-        manifest.pending_step = None
-        execution.status = "waiting"
-        # Rotate capability so all delayed messages from the stopped worker fail.
-        execution.step_attempt_token, execution.worker_token = uuid4().hex, None
-        execution.terminal_status = None
-        return self._write(manifest, generation, "recovery").execution
+        released = self._write(manifest, generation, "release")
+        if released.runtime:
+            from aigear.management.pipeline_runtime import archive
+            archive(self.bucket, released)
+            if succeeded and released.execution.keep_latest is not None:
+                from aigear.management.retention import retire_after_success
+                retire_after_success(self.bucket, released)
+        return released
 
     @contextmanager
     def management_operation(self, run_id, started_at, *, seal):
@@ -203,7 +278,10 @@ class RunOwnership:
                 raise ExecutionConflict("Active context belongs to another workspace", phase="operation")
             yield active
             return
-        execution = self.acquire(run_id, started_at)
+        from aigear.management.pipeline_runtime import digest, process_identity, RuntimePlan
+        plan = RuntimePlan(scope="single", requested_steps=["_management"], executor=process_identity(),
+                           digest=digest([self.pipeline_version, "_management"]))
+        execution = self.acquire(run_id, started_at, plan=plan, expected_steps=["_management"])
         try:
             execution = self.prepare_step(run_id, execution.owner_token, "_management")
             with self.claim(run_id, execution.owner_token, execution.current_step, execution.step_attempt_token) as context:
@@ -231,6 +309,13 @@ class AssetContext:
     def __init__(self, ownership, run_id, owner, step, attempt, worker):
         self.ownership, self.run_id, self.owner = ownership, run_id, owner
         self.step, self.attempt, self.worker = step, attempt, worker
+        self.resources = ExitStack()
+        self.keep_latest = None
+        self.configured_keep_latest = None
+        self.retention_enabled = True
+        from aigear.management.lineage import Selection
+        self.selection = Selection()
+        self.resources.callback(self.selection.close)
 
     def current(self):
         if _active.get() is not self:
@@ -255,21 +340,45 @@ class AssetContext:
         elif manifest.pending_step.writes_started:
             raise OperationIncomplete("Pending writes need a commit update", phase="commit")
         execution = manifest.execution
+        from aigear.management.lineage import queue_cleanup, drain
+        queue_cleanup(manifest)
+        execution.retry_defaults.clear()
+        execution.retry_inputs.clear()
+        if manifest.pending_step.outputs:
+            execution.output_steps.append(self.step)
+        execution.keep_latest = self.keep_latest if self.retention_enabled else None
         execution.committed_steps.append(self.step)
         execution.status, execution.worker_token = "waiting", None
         manifest.pending_step = None
-        return self.ownership._write(manifest, generation, "commit")
+        try:
+            result = self.ownership._write(manifest, generation, "commit")
+        except Exception:
+            # A successful conditional write can lose its response. Only accept the
+            # exact transition this worker attempted, never an unrelated successor.
+            result, _ = self.ownership.read()
+            if result != manifest:
+                raise
+        if execution.reference_cleanup:
+            drain(self.ownership)
+        return result
 
     def fail(self, cleanup=None):
         manifest, generation = self.current()
+        if manifest.pending_operation and manifest.pending_operation.kind == "register":
+            raise OperationIncomplete("Reconcile operation before failure cleanup", phase="failure")
         if cleanup is not None:
             cleanup(manifest)
         elif manifest.pending_step.writes_started:
             raise OperationIncomplete("Pending writes need failure cleanup", phase="failure")
+        from aigear.management.lineage import queue_cleanup, drain
+        queue_cleanup(manifest, failed=True)
         manifest.pending_step = None
         manifest.execution.status = "waiting"
         manifest.execution.terminal_status = "failed"
-        return self.ownership._write(manifest, generation, "failure")
+        result = self.ownership._write(manifest, generation, "failure")
+        if manifest.execution.reference_cleanup:
+            drain(self.ownership)
+        return result
 
 
 def active_context(*, required=True):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import threading
 from dataclasses import dataclass
@@ -17,6 +18,7 @@ class RunLogContext:
     gcp_logging: bool = False
     project_id: str | None = None
     log_source: str = "ml_pipeline"
+    attempt_id: str | None = None
 
     def as_log_fields(self) -> dict[str, str]:
         fields = {
@@ -28,6 +30,8 @@ class RunLogContext:
         }
         if self.project_name:
             fields["project_name"] = self.project_name
+        if self.attempt_id:
+            fields["attempt_id"] = self.attempt_id
         return fields
 
     @classmethod
@@ -47,6 +51,8 @@ class RunLogContext:
             pipeline_version=pipeline_version,
             step_name=step_name,
             project_name=project_name,
+            attempt_id=hashlib.sha256(os.environ["AIGEAR_STEP_ATTEMPT_TOKEN"].encode()).hexdigest()[:12]
+            if os.environ.get("AIGEAR_STEP_ATTEMPT_TOKEN") else None,
         )
 
     @classmethod

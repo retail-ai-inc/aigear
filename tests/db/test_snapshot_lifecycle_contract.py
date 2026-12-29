@@ -13,10 +13,10 @@ def test_retirement_uses_same_fixed_generation_and_custom_time_contract(stores, 
     manager = asset.AssetManagement('v1', 'feature', bucket_name='train')
     assets = Assets._from_bucket('v1', source)
     for number in range(2):
-        with asset_runtime.workflow_step('v1', 'features', SimpleNamespace()):
+        with asset_runtime.workflow_step('v1', 'features', SimpleNamespace(), training_step='features'):
             manager.get_local_path('x').write_bytes(str(number).encode())
             manager.upload('x')
-        assets.register()
+        assets.register_snapshot()
     result = assets.retire(1)
     assert len(result.retired) == 1 and len(assets.list()) == 1
     meta, snapshot = assets._snapshots(('trash',))[0]
@@ -35,10 +35,11 @@ def test_running_restore_has_same_lineage_and_retention_behavior_on_both_backend
     assets = Assets._from_bucket('v1', source)
     checkpoints = []
     for content in [b'original', b'new']:
-        with asset_runtime.workflow_step('v1', 'features', SimpleNamespace()):
+        with asset_runtime.workflow_step('v1', 'features', SimpleNamespace(), training_step='features'):
             manager.get_local_path('x').write_bytes(content); manager.upload('x')
-        checkpoints.append(assets.register())
+        checkpoints.append(assets.register_snapshot())
     assets.retire(1)
+    assets.restore(checkpoints[0].run_id)
     assets.restore(checkpoints[0].run_id, target='running')
     assert manager.download('x').read_bytes() == b'original'
     assert source.get_metadata('running/v1/feature/x').custom_time is None

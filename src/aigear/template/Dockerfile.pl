@@ -1,20 +1,23 @@
-FROM python:3.12-slim-bookworm
-COPY --from=ghcr.io/astral-sh/uv:0.11.6 /uv /uvx /bin/
+FROM python:3.12.16-slim-bookworm@sha256:62ed8e07e544e8555c5d93748d5275015136b7f5c52b5e8679b4de339c3779d3
+COPY --from=ghcr.io/astral-sh/uv:0.13.6@sha256:af22a52f5eafef3d78e551599d405c02df61919d18028f0cea8eda93bc9986d0 /uv /bin/uv
 
 # Fixed by aigear/common/constant.py (VENV_BASE_DIR). Do NOT change.
 ENV VENV_BASE=/opt/venv \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PYTHON=/usr/local/bin/python3.12 \
     UV_LINK_MODE=copy
 
-# venv name must match venv_pl in env.json. Add one block per pipeline.
+# venv name must match venv_pl in env.json.
 ENV VENV_PL=${VENV_BASE}/pl
 
 WORKDIR /pl
 
-COPY requirements_pl.txt ./
+COPY uv_env/ /uv_env/
 
 RUN --mount=type=cache,target=/root/.cache/uv \
-    uv venv ${VENV_PL} --python 3.12.7 \
- && uv pip install --python ${VENV_PL} -r requirements_pl.txt
+    UV_PROJECT_ENVIRONMENT=${VENV_PL} \
+    uv sync --project /uv_env --package aigear-pl --locked --no-dev \
+ && test -x ${VENV_PL}/bin/aigear-task
 
 COPY . .
 

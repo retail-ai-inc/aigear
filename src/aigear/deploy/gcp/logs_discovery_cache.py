@@ -36,8 +36,9 @@ def _query_cache_key(
     step: str | None,
     log_source: str | None,
     limit: int,
+    *, project_id=None, version=None,
 ) -> str:
-    return f"{run_id}|{step or ''}|{log_source or ''}|{limit}"
+    return json.dumps([project_id, version, run_id, step, log_source, limit])
 
 
 def load_logs_from_cache(
@@ -45,10 +46,11 @@ def load_logs_from_cache(
     step: str | None,
     log_source: str | None,
     limit: int,
+    *, project_id=None, version=None,
 ) -> list[dict[str, Any]] | None:
     """Return cached log entries, or None on miss/expiry."""
     cache = _prune_expired_cache(_load_cache())
-    key = _query_cache_key(run_id, step, log_source, limit)
+    key = _query_cache_key(run_id, step, log_source, limit, project_id=project_id, version=version)
     item = cache.get("queries", {}).get(key)
     if not isinstance(item, dict):
         _save_cache(cache)
@@ -68,12 +70,13 @@ def save_logs_to_cache(
     log_source: str | None,
     limit: int,
     entries: list[dict[str, Any]],
+    *, project_id=None, version=None,
 ) -> None:
     if not entries:
         return
     cache = _prune_expired_cache(_load_cache())
     now = int(datetime.now(timezone.utc).timestamp())
-    key = _query_cache_key(run_id, step, log_source, limit)
+    key = _query_cache_key(run_id, step, log_source, limit, project_id=project_id, version=version)
     cache.setdefault("queries", {})[key] = {
         "entries": entries,
         "expires_at_epoch": now + CACHE_TTL_SECONDS,
@@ -100,7 +103,7 @@ def _prune_expired_cache(cache: dict[str, Any]) -> dict[str, Any]:
     cache["queries"] = {
         key: item
         for key, item in queries.items()
-        if isinstance(item, dict) and int(item.get("expires_at_epoch", 0)) > now
+        if isinstance(item, dict) and item.get("entries") and int(item.get("expires_at_epoch", 0)) > now
     }
     return cache
 

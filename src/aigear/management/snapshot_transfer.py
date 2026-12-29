@@ -17,7 +17,8 @@ def write_manifest(bucket, key, snapshot, generation, operation, *, custom_time=
 
 def _same_members(left, right):
     from aigear.management.assets import _step_identity
-    return (left.run_id == right.run_id and left.registered_at == right.registered_at
+    return (left.pipeline_version == right.pipeline_version and left.sealed_at == right.sealed_at
+            and left.run_id == right.run_id and left.registered_at == right.registered_at
             and left.run_started_at == right.run_started_at and left.sealed == right.sealed
             and set(left.steps) == set(right.steps)
             and all(_step_identity(left.steps[name]) == _step_identity(step) for name, step in right.steps.items()))
@@ -188,6 +189,8 @@ def resume_transfer(assets, operation):
             assets._persist_operation(operation)
     target.retired_at = operation.retired_at if location == 'trash' else None
     verify_target(target, retention=True)
+    from .registration import move_registration
+    move_registration(assets, fixed, location, target.retired_at)
     target.pending_operation = None
     target.revision += 1
     target.updated_at = datetime.now(timezone.utc)

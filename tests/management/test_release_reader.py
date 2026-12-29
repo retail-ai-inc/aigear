@@ -3,7 +3,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from aigear import Assets
+from aigear import AssetManager
 from aigear.common.asset_runtime import workflow_step
 from aigear.common.schema.bucket_schema import StoragePermissionDenied
 from aigear.management.asset import AssetManagement
@@ -13,17 +13,19 @@ from aigear.management.release import read_release
 
 @pytest.fixture
 def project(tmp_path, monkeypatch):
+    from tests.gcs_service import GCSService
+    GCSService(monkeypatch)
     monkeypatch.chdir(tmp_path)
     config = SimpleNamespace(gcp=SimpleNamespace(gcp_project_id='project', logging=False,
-        bucket=SimpleNamespace(on=False, train_bucket=SimpleNamespace(bucket_name='train'))))
-    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=False)
-    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=False)
-    assets = Assets('v1', project_id='project', bucket_name='train', bucket_on=False, release_bucket_name='release')
+        bucket=SimpleNamespace(on=True, train_bucket=SimpleNamespace(bucket_name='train'))))
+    feature = AssetManagement('v1', 'feature', project_id='project', bucket_name='train', bucket_on=True)
+    model = AssetManagement('v1', 'training', project_id='project', bucket_name='train', bucket_on=True)
+    assets = AssetManager('v1', project_id='project', bucket_name='train', bucket_on=True, release_bucket_name='release')
     def publish(version, *, valid=True):
         with workflow_step('v1', 'training', config):
             feature.get_local_path('scaler.json').write_bytes(json.dumps({'version': version}).encode()); feature.upload('scaler.json')
             model.get_local_path('model.json').write_bytes(json.dumps({'version': version}).encode() if valid else b'invalid-json'); model.upload('model.json')
-        assets.publish(extra_files=['feature/scaler.json'])
+        assets.publish_model(asset_id=assets.register_snapshot().asset_id, extra_files=['feature/scaler.json'])
     publish(1)
     return assets, publish
 
@@ -34,7 +36,7 @@ class Consumer:
 
     def reload(self):
         bundle = read_release(self.bucket, 'v1')
-        candidate = (json.loads(bundle.files['model.json']), json.loads(bundle.files['feature/scaler.json']))
+        candidate = (json.loads(bundle.files['model.json']), json.loads(bundle.files['scaler.json']))
         self.current = candidate
 
 
@@ -77,13 +79,18 @@ def test_failed_reload_preserves_old_group_and_new_consumer_unready(project, mon
     bucket = assets._release_bucket
     consumer = Consumer(bucket); consumer.reload(); old = consumer.current
     if failure == 'missing':
-        meta = bucket.get_metadata('v1/feature/scaler.json')
+        meta = bucket.get_metadata('v1/scaler.json')
         bucket.delete(meta.name, if_generation_match=meta.generation)
     elif failure == 'checksum':
         original = bucket.read_bytes
         monkeypatch.setattr(bucket, 'read_bytes', lambda key, **kwargs: b'wrong' if key == 'v1/model.json' else original(key, **kwargs))
     else:
-        monkeypatch.setattr(assets._bucket, 'copy_blob', lambda *a, **k: (_ for _ in ()).throw(OSError('candidate failed')))
+        original = bucket.copy_blob
+        def interrupt(src, dest, **kwargs):
+            if dest == 'v1/model.json':
+                raise OSError('candidate failed')
+            return original(src, dest, **kwargs)
+        monkeypatch.setattr(bucket, 'copy_blob', interrupt)
         with pytest.raises(OperationIncomplete): publish(2)
     with pytest.raises(OperationIncomplete): consumer.reload()
     assert consumer.current is old
@@ -103,7 +110,7 @@ def test_decoder_failure_does_not_replace_old_memory_group(project):
 def test_missing_members_have_bounded_attempts_and_all_reads_are_versioned(project, monkeypatch):
     assets, publish = project
     bucket = assets._release_bucket
-    meta = bucket.get_metadata('v1/feature/scaler.json'); bucket.delete(meta.name, if_generation_match=meta.generation)
+    meta = bucket.get_metadata('v1/scaler.json'); bucket.delete(meta.name, if_generation_match=meta.generation)
     original = bucket.read_bytes
     reads = []
     def tracked(key, *, generation=None):
@@ -112,7 +119,7 @@ def test_missing_members_have_bounded_attempts_and_all_reads_are_versioned(proje
         return original(key, generation=generation)
     monkeypatch.setattr(bucket, 'read_bytes', tracked)
     with pytest.raises(OperationIncomplete): read_release(bucket, 'v1', max_attempts=2)
-    assert reads.count('v1/feature/scaler.json') == 2
+    assert reads.count('v1/scaler.json') == 2
 
 
 def test_unknown_schema_rejected_without_fallback(project):

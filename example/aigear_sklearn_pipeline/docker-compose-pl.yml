@@ -3,15 +3,9 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.pl
-#    image: pl_test:latest
+    pull_policy: never
     working_dir: /pl
-    command: |
-      sh -c "
-      $$VENV_PL/bin/aigear-task workflow --version logistic_regression --step fetch_data &&
-      $$VENV_PL/bin/aigear-task workflow --version logistic_regression --step preprocessing &&
-      $$VENV_PL/bin/aigear-task workflow --version logistic_regression --step training &&
-      tail -f /dev/null
-      "
+    command: ["sh", "-ec", "/opt/venv/pl/bin/aigear-task workflow --version logistic_regression --step fetch_data && /opt/venv/pl/bin/aigear-task workflow --version logistic_regression --step preprocessing && /opt/venv/pl/bin/aigear-task workflow --version logistic_regression --step training"]
     volumes:
       - .:/pl:rw
 

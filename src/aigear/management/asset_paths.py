@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+import warnings
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -21,7 +22,7 @@ def relative_path(value: str) -> str:
     """Validate an object key and normalize only trailing forward slashes.
 
     Windows aliases are rejected on every platform so a cloud object always has
-    an unambiguous representation in the local backend and cache.
+    an unambiguous representation in the local backend.
     """
     if not isinstance(value, str) or not value or value.startswith("/"):
         raise InvalidAssetPath("Expected a nonempty bucket-relative path")
@@ -56,11 +57,18 @@ def release_path(value: str) -> str:
     return _member_path(value)
 
 
+def category_segment(value: str) -> str:
+    if not re.fullmatch(r"[a-z][a-z0-9_-]*", identifier(value)):
+        raise InvalidAssetPath("Expected a lowercase asset category")
+    return value
+
+
 def artifact_path(value: str) -> str:
     value = _member_path(value)
     parts = value.split("/")
-    if len(parts) < 2 or parts[0] not in ARTIFACT_CATEGORIES:
-        raise InvalidAssetPath("Artifact path must include dataset/, feature/ or training/ and a file")
+    if len(parts) < 2:
+        raise InvalidAssetPath("Artifact path must include a category and a file")
+    category_segment(parts[0])
     return value
 
 
@@ -122,18 +130,34 @@ def resolve_under(root: Path, key: str) -> Path:
 @dataclass(frozen=True)
 class LocalAssetRoots:
     bucket: Path
-    cache: Path
 
 
 def local_asset_roots(project_dir: Path, bucket_name: str, pipeline_version: str) -> LocalAssetRoots:
-    """Derive separate, contained roots without creating directories."""
     project = Path(project_dir).resolve()
-    bucket_name = identifier(bucket_name)
-    pipeline_version = identifier(pipeline_version)
-    bucket = resolve_under(project, f"asset/buckets/{bucket_name}")
-    cache = resolve_under(project, f"asset/cache/{bucket_name}/{pipeline_version}")
-    if not bucket.is_relative_to(project / "asset" / "buckets") or not cache.is_relative_to(project / "asset" / "cache"):
-        raise InvalidAssetPath("Local roots must stay in their bucket/cache namespaces")
-    if bucket.is_relative_to(cache) or cache.is_relative_to(bucket):
-        raise InvalidAssetPath("Bucket and cache roots must not overlap")
-    return LocalAssetRoots(bucket=bucket, cache=cache)
+    identifier(pipeline_version)
+    bucket = project / "asset" / identifier(bucket_name)
+    if bucket.resolve() != bucket or bucket_name.casefold() in {"cache", "buckets"}:
+        raise InvalidAssetPath("Local bucket escapes managed namespaces")
+    if not bucket.exists() and (any((bucket.parent / old / bucket_name).exists() for old in ("buckets", "cache"))
+                                or (bucket.parent / "buckets/.aigear-local").exists()):
+        warnings.warn("Legacy assets detected. Retrain or migrate verified snapshots before switching.", stacklevel=2)
+    return LocalAssetRoots(bucket)
+
+
+def local_member(root: Path, key: str) -> Path:
+    parts = relative_path(key).split("/")
+    if parts[0] == "running":
+        parts = parts[1:]
+    elif parts[0] == "assets" and len(parts) >= 3:
+        run_id, _, stamp = parts[2].rpartition("_")
+        try:
+            started = datetime.strptime(stamp, "%Y%m%dT%H%M%S%fZ").replace(tzinfo=timezone.utc)
+        except ValueError as exc:
+            raise InvalidAssetPath("Invalid snapshot directory") from exc
+        if snapshot_directory(run_id, started) != parts[2]:
+            raise InvalidAssetPath("Noncanonical snapshot directory")
+        parts[2] = identifier(run_id)
+    target = resolve_under(root, "/".join(parts))
+    if target != root.joinpath(*parts) or (target.is_file() and target.stat().st_nlink > 1):
+        raise InvalidAssetPath("Linked asset paths are not allowed")
+    return target

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 from pathlib import Path
 from typing import Type, TypeVar
 
@@ -48,6 +49,23 @@ def _load_raw(env_path: Path = ENV_PATH) -> dict:
 
 
 # ─── Unified config ──────────────────────────────────────────────────────────
+
+
+def validate_runtime(cfg):
+    options = cfg.get("runtime", {})
+    if not isinstance(options, dict) or set(options) - {"images", "input_version", "training_step", "auto_recover", "input_resolver"}:
+        raise ValueError("Unknown pipeline runtime setting")
+    for key in ("training_step", "input_version", "input_resolver"):
+        if key in options and (not isinstance(options[key], str) or not options[key].strip()):
+            raise ValueError(f"Invalid runtime {key}")
+    if "auto_recover" in options and type(options["auto_recover"]) is not bool:
+        raise ValueError("Invalid automatic recovery setting")
+    images = options.get("images", {})
+    if not isinstance(images, dict) or any(step not in cfg or not isinstance(image, str) or not image.strip()
+                                           for step, image in images.items()):
+        raise ValueError("Invalid step images")
+    if "idempotency_key" in cfg.get("scheduler", {}):
+        raise ValueError("Recurring jobs cannot reuse a constant idempotency key")
 
 
 class AppConfig:
@@ -121,6 +139,7 @@ class AppConfig:
         if cfg is None:
             logger.warning(f"Pipeline version '{version}' not found in config.")
             return {}
+        validate_runtime(cfg)
         return cfg
 
     # ── Raw access ───────────────────────────────────────────────────────────
@@ -141,7 +160,7 @@ class AppConfig:
             if bucket.train_bucket.trash_retention_days is not None:
                 # Supply defaults to generated project schemas without changing
                 # the raw cache. Old project schemas still see their old fields.
-                gcp = {**gcp, "bucket": bucket.model_dump()}
+                gcp = {**gcp, "bucket": bucket.model_dump(exclude_none=True)}
                 raw = {**raw, "aigear": {**aigear, "gcp": gcp}}
         return model.model_validate(raw)
 
@@ -158,6 +177,9 @@ class AppConfig:
             logger.info(f"The 'env_schema' already exists: {output_path}.")
             return
 
+        if ENV_PATH.is_file():
+            for cfg in _load_raw(ENV_PATH).get("pipelines", {}).values():
+                validate_runtime(cfg)
         generate_schema(
             input_path=ENV_PATH,
             input_file_type=InputFileType.Json,
@@ -166,6 +188,16 @@ class AppConfig:
             class_name="EnvSchema",
             forced_generate=forced_generate,
         )
+        if output_path.is_file():
+            # JSON inference makes the sample count mandatory. Keep generated
+            # projects loadable after removing the setting or resetting to null.
+            source = output_path.read_text(encoding="utf-8")
+            updated = re.sub(
+                r"(?m)(^class TrainBucket\(BaseModel\):\n(?:    .*\n)*?    keep_latest: ).*$",
+                r"\g<1>int | None = None", source,
+            )
+            if updated != source:
+                output_path.write_text(updated, encoding="utf-8")
 
     @classmethod
     def delete_env_schema(cls) -> None:

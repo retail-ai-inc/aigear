@@ -53,6 +53,8 @@ def get_argument() -> argparse.Namespace:
         choices=["staging", "production"],
         help="Deployment environment for model service yaml (default: staging).",
     )
+    parser.add_argument("--scope", choices=["full", "single"], default="full",
+                        help="Use single for an explicit one-step request.")
     return parser.parse_args()
 
 
@@ -73,9 +75,9 @@ def gcp_scheduler() -> None:
     step_names = args.step_names.split(",") if args.step_names else []
 
     if args.create:
-        create_scheduler(args.version, step_names, args.env)
+        create_scheduler(args.version, step_names, args.env, scope=args.scope)
     elif args.update:
-        update_scheduler(args.version, step_names, args.env)
+        update_scheduler(args.version, step_names, args.env, scope=args.scope)
     elif args.delete:
         delete_scheduler(args.version)
     elif args.status:
