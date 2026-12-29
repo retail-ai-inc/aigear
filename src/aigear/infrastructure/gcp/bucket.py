@@ -84,7 +84,7 @@ class Bucket:
         try:
             current = client.get_lifecycle()
             expected = merge_trash_lifecycle(current.rules, days)
-            return (f'EXISTS [explicit purge after {days} days]' if expected == current.rules
+            return ('EXISTS' if expected == current.rules
                     else f'PARTIAL [legacy trash deletion enabled]')
         finally:
             client.close()

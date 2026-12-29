@@ -42,7 +42,7 @@ def _make_infra():
     infra.service_accounts = MagicMock()
     infra.service_accounts.sa_email = infra.service_account
     infra.model_bucket = MagicMock()
-    infra.model_bucket.trash_lifecycle_status.return_value = 'EXISTS [trash lifecycle: 30 days since Custom-Time]'
+    infra.model_bucket.trash_lifecycle_status.return_value = 'EXISTS'
     infra.release_model_bucket = MagicMock()
     infra.artifacts = MagicMock()
     infra.pubsub = MagicMock()
@@ -126,7 +126,9 @@ def test_training_lifecycle_and_shared_bucket_resource_dedup(method, days, share
     infra.release_model_bucket.ensure_trash_lifecycle.assert_not_called()
     if method == 'status':
         assert infra.model_bucket.trash_lifecycle_status.call_count == int(days is not None)
-        if days is not None: assert 'Custom-Time' in capsys.readouterr().out
+        output = capsys.readouterr().out
+        assert any('Model Bucket' in line and line.rstrip().endswith('EXISTS')
+                   for line in output.splitlines())
     if shared:
         infra.release_model_bucket.describe.assert_not_called()
         infra.release_model_bucket.create.assert_not_called()

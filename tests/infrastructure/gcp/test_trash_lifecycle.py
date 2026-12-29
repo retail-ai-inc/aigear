@@ -84,8 +84,8 @@ def test_lifecycle_update_uses_read_metageneration_and_is_idempotent(monkeypatch
     bucket.ensure_trash_lifecycle(30)
     assert client.update_lifecycle.call_count == 1
     assert client.close.call_count == 2
-    assert bucket.trash_lifecycle_status(30).startswith('EXISTS')
-    assert bucket.trash_lifecycle_status(60).startswith('EXISTS')
+    assert bucket.trash_lifecycle_status(30) == 'EXISTS'
+    assert bucket.trash_lifecycle_status(60) == 'EXISTS'
     assert client.update_lifecycle.call_count == 1
 
 
