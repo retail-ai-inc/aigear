@@ -113,18 +113,20 @@ aigear-task <subcommand> [options]
 
 #### Subcommand: `workflow`
 
-Run a single named pipeline step locally.
+Run the configured Python workflow in order. Use `--step` for one explicitly selected step. Both paths create a Runtime V2 plan and archive a terminal result. A managed worker claims its reserved attempt.
 
+```bash
+aigear-task workflow --version VERSION [--step STEP_NAME] [--idempotency-key BATCH]
+aigear-task status --version VERSION [--run-id RUN_ID] [--json]
+aigear-task history --version VERSION [--limit 20] [--before RUN_ID] [--json]
+aigear-task inspect --version VERSION [--apply] [--json]
+aigear-task recover --version VERSION --run-id RUN_ID [--verify-deployment] [--dry-run]
+aigear-task resume --version VERSION --run-id RUN_ID [--dry-run]
 ```
-aigear-task workflow --version VERSION --step STEP_NAME
-```
 
-| Argument | Description |
-|---|---|
-| `--version` | Pipeline version (e.g., `logistic_regression`) |
-| `--step` | Step name as defined in `env.json` (e.g., `fetch_data`). The full module path is looked up from `env.json`. |
+Ordinary runs accept floating image tags and require no input version. Local business keys require a fixed `AIGEAR_RUNTIME_REVISION` and `AIGEAR_INPUT_VERSION`. Reusing a key with a different plan fails. Start a new batch to retrain after failure.
 
-Successful workflow execution exits with code **0**. Missing pipeline/step configuration, module loading failures, and step exceptions exit with code **1**. A scheduled step failure stops the queue; subsequent steps are logged as `pipeline_step_cancelled` and appear as `CANCELLED` in `aigear-logs`.
+Inspect the allowed actions and blockers before applying a preview. Replace `--dry-run` with `--apply --plan-id PLAN_ID` on the same command. Recovery can finish cleanup or repair an archive. Resume requires matching immutable inputs and code or a verified cloud queue. Deployment verification checks existing resources without repeating the deployment. Automatic inspection with writes requires `runtime.auto_recover=true`. A new preview is required after a workspace generation or deployment resource changes.
 
 #### Subcommand: `grpc`
 
@@ -145,7 +147,7 @@ aigear-task grpc --version VERSION
 Manage Cloud Scheduler jobs that trigger pipeline steps via Pub/Sub.
 
 ```
-aigear-scheduler <command> --version VERSION [--step_names STEPS] [--env ENV]
+aigear-scheduler <command> --version VERSION [--step_names STEPS] [--scope full|single] [--env ENV]
 ```
 
 | Command | `--step_names` required | Description |
@@ -163,6 +165,7 @@ aigear-scheduler <command> --version VERSION [--step_names STEPS] [--env ENV]
 |---|---|---|
 | `--version` | — | Pipeline version (required for all commands) |
 | `--step_names` | — | Comma-separated step names, e.g. `fetch_data,training` (required for `--create` / `--update`) |
+| `--scope` | `full` | Create and update only. Use `single` for one explicit step. A one-step full pipeline retains `full`. |
 | `--env` | `staging` | Deployment environment for model service: `staging` or `production` |
 
 **Examples**
@@ -182,7 +185,7 @@ aigear-scheduler --pause  --version logistic_regression
 aigear-scheduler --resume --version logistic_regression
 ```
 
-> The scheduler job name, cron schedule, and Pub/Sub topic are read from the `scheduler` block in `env.json` for the given `--version`.
+Job name, schedule and timezone come from the pipeline scheduler block. The topic comes from `aigear.gcp.pub_sub.topic_name`. Create and update generate the same ordered task array. Verify the stored Job before triggering it. Recurring jobs use each publication identity for deduplication.
 
 ---
 
@@ -368,140 +371,24 @@ aigear-kms-env {--encrypt | --decrypt}
 
 ### `aigear-logs`
 
-Discover run IDs for a given date/version and then query logs by `run_id`. **Run discovery always scans Cloud Logging.** **Log queries by `run_id`** use a local cache (3 hours TTL) after the first fetch — pipeline logs are immutable once a run finishes. Use `--clear-cache` if you queried mid-run and need a fresh read.
-
-```
-aigear-logs [--version VERSION --run-date YYYY-MM-DD]
-            [--run-id RUN_ID]
-            [--step STEP_NAME]
-            [--format {full,concise}]
-            [--log-source {cloud_function,ml_pipeline,all}]
-            [--time-zone IANA_TZ]
-            [--limit N]
-            [--clear-cache]
-```
-
-| Argument | Default | Description |
-|---|---|---|
-| `--version` | — | Pipeline version used during discovery mode |
-| `--run-date` | — | Date interpreted in scheduler timezone, then converted to UTC for querying |
-| `--run-id` | — | Direct query mode; skips discovery |
-| `--step` | `all` | Step scope: omit or `all` = every step; a name (e.g. `training`) = that step only |
-| `--format` | `concise` | `concise` = step timeline summary (default); `full` = raw JSON log stream |
-| `--log-source` | *(none)* | Narrow by layer: `cloud_function`, `ml_pipeline`, or `all` (both sections). Omitted = one combined query with no source filter |
-| `--time-zone` | scheduler `time_zone` from `env.json` | Override timezone used to interpret `--run-date` |
-| `--limit` | `200` | Max logs returned per query (use `500` when tracing failures) |
-| `--discovery-limit` | `1000` | Max log entries scanned per discover query |
-| `--clear-cache` | `false` | Remove local log query cache and exit |
-
-**Step scope (`--step`) and output format (`--format`)**
-
-| Command | Output |
-|---|---|
-| `aigear-logs --run-id <id>` | Step timeline for the full pipeline (default `--format concise`) |
-| `aigear-logs --run-id <id> --step all` | Same as above (explicit) |
-| `aigear-logs --run-id <id> --step training` | One-line timeline for `training` (default concise) |
-| `aigear-logs --run-id <id> --format full` | Raw JSON for all steps |
-| `aigear-logs --run-id <id> --format full --step training` | Raw JSON for the `training` step only |
-
-`--format concise` merges `cloud_function` and `ml_pipeline` lifecycle events into one table. Infrastructure failures (`vm_step_failed`, `vm_creation_failed`, legacy CF `pipeline_step_failed`) and container failures (`pipeline_step_failed` on `ml_pipeline`) appear in the **DETAIL** column. When a step calls `emit_step_result()`, structured metrics show in **DETAIL** for successful steps.
-
-Task validation and command-building failures also appear as `FAILED`. After a step failure, unexecuted steps appear as `CANCELLED` with the failed step in **DETAIL**. Cancellation does not replace an already running, successful, or failed step. A later CF `vm_step_failed` entry with `exit_code=pipeline_failed` preserves an earlier Python failure summary.
-
-Failed rows are followed by **Failure details**, including captured multiline output, `failure_stage`, and `command_exit_code` when available. Command output is limited to the last **8192 bytes**, with a truncation notice when exceeded. Duplicate error messages are shown once. If no output was captured, the CLI explains that only the failure summary is available and that VM command details require the updated Cloud Function startup script.
-
-Example timeline:
-
-```
-=== Step timeline (run_id=26fe3e695ca7d8c6) ===
-STEP            STATUS   STARTED (UTC)              FINISHED (UTC)             DURATION  DETAIL
-fetch_data      OK       2026-06-03T06:33:06Z       2026-06-03T06:33:11Z       5s
-preprocessing   OK       2026-06-03T06:34:39Z       2026-06-03T06:34:43Z       4s
-training        OK       2026-06-03T06:36:11Z       2026-06-03T06:36:16Z       5s
-model_service   FAILED   —                          —                          —         docker_image_not_found (...)
-```
-
-**Examples**
-
 ```bash
-# Default: step timeline for all steps
-aigear-logs --run-id <run_id>
-
-# Raw JSON for all steps
-aigear-logs --run-id <run_id> --format full --limit 500
-
-# Single step — timeline (default) or raw JSON
-aigear-logs --run-id <run_id> --step training
-aigear-logs --run-id <run_id> --format full --step training --limit 500
-
-# Split infra vs container sections (requires --format full)
-aigear-logs --run-id <run_id> --format full --log-source all --limit 500
+aigear-logs --version VERSION --run-date YYYY-MM-DD [--time-zone Asia/Tokyo] [--discovery-limit 1000]
+aigear-logs --run-id RUN_ID [--version VERSION] [--step STEP_NAME] [--limit 200]
+aigear-logs --version VERSION --run-id RUN_ID --format json
+aigear-logs --version VERSION --run-id RUN_ID --format full --log-source all
+aigear-logs --clear-cache
 ```
 
-**Logging contract (`log_source` + `event`)**
-
-| Layer | `log_source` | Typical `event` | Query with |
-|-------|--------------|-----------------|------------|
-| Cloud Function / VM orchestration | `cloud_function` | `run_context_initialized`, `vm_created`, `vm_creation_failed`, **`vm_step_failed`**, `pipeline_step_cancelled`, `task_validation_failed`, `pipeline_command_build_failed` | `--log-source cloud_function` |
-| Container `aigear-task` | `ml_pipeline` | `pipeline_step_started`, **`pipeline_step_failed`**, … | `--log-source ml_pipeline` |
-
-Rules:
-
-- **Docker pull, authentication, and deploy command** failures are logged under **`cloud_function`** as **`vm_step_failed`** (includes `exit_code`, `docker_image`, and captured command output). VM creation failures use **`vm_creation_failed`**.
-- **Python step exceptions** produce **`pipeline_step_failed`** under **`ml_pipeline`** (`error_message` / `error_type` on lifecycle; strings truncated to 2KB). The updated startup script also reports the nonzero container exit under **`cloud_function`** as **`vm_step_failed`**, with `exit_code=pipeline_failed` and the last 8192 bytes of command output, even when `gcp.logging=false`.
-- Legacy deployments may still show `pipeline_step_failed` with `log_source=cloud_function` for VM errors; discover and query accept both.
-- VM serial / startup `echo` is **not** in Cloud Logging — use GCE serial port for raw stdout.
-
-**Failure troubleshooting**
-
-See **[Troubleshooting pipeline logs](troubleshooting-logs.md)** for the full guide: `cloud_function` (Docker / VM / startup script) vs `ml_pipeline` (container step), disambiguating legacy vs current `pipeline_step_failed`, command templates, Cloud Console filters, serial port fallback, and the post-deploy checklist.
-
-| Symptom | Command |
-|---------|---------|
-| Find runs for a day | `aigear-logs --version <v> --run-date <YYYY-MM-DD> [--discovery-limit 2000]` |
-| Quick step pass/fail (default) | `aigear-logs --run-id <id>` |
-| All step logs (raw JSON) | `aigear-logs --run-id <id> --format full --limit 500` |
-| One step only | `aigear-logs --run-id <id> --step <name>` or add `--format full` for JSON |
-| Infra / Docker failure | `aigear-logs --run-id <id> --format full --log-source cloud_function --limit 500` |
-| Step code failure | `aigear-logs --run-id <id> --format full --log-source ml_pipeline --limit 500` |
-| Unsure / both layers | `aigear-logs --run-id <id> --format full --log-source all --limit 500` |
-| Queried mid-run, need fresh logs | `aigear-logs --clear-cache` then re-query |
-
-Empty query results are **not** cached. After a run finishes, logs are stable for 3 hours in the local cache.
-
-**Pipeline logging (`env.json` → `aigear.gcp.logging`)**
-
-| Environment | Behavior |
+| Option | Behavior |
 |---|---|
-| Local `aigear-task` | `Logging.for_task()` → stdout only |
-| VM + `gcp.logging=false` | stdout with run fields; lifecycle events to Cloud Logging |
-| VM + `gcp.logging=true` | stdout + all task logs to Cloud Logging (`log_source=ml_pipeline`, `run_id`, …) |
+| `--run-date` | Search by Run start day in the scheduler time zone. Requires a version. Discovery always queries Cloud Logging. |
+| `--run-id` | Fetch events across days. Supply a version to disambiguate identities or check the exact V2 record. |
+| `--step` | One named step or `all` by default. |
+| `--format` | `concise` shows the step timeline, `json` gives structured results and `full` displays individual log entries. |
+| `--log-source` | Select `cloud_function`, `ml_pipeline` or `native_deployment`. Omit to merge sources. Use `all` with full output for separate sections. |
+| `--limit`, `--discovery-limit` | Per-query limits for details and discovery. Increase a limit after a truncation warning. |
+| `--clear-cache` | Remove local detail entries and exit. Incomplete or running results refresh automatically. |
 
-Lifecycle events (`pipeline_step_started` / `finished` / `failed`, `vm_step_failed`, …) are written to Cloud Logging for runs with installed run context and drive `--format concise`. **Business logs** are sent individually to Cloud Logging when `gcp.logging=true`. Otherwise they stay on the VM serial port, except that the updated startup script captures the tail of failed command output in the CF failure payload. Use `--step <name> --log-source ml_pipeline` to read individual business entries after enabling logging.
+Multiple matches prompt for selection in an interactive shell. In non-interactive mode, select a returned ID with a second command. For automation use `--run-id` with `--format json` and check the returned groups and notes.
 
-Optional **`emit_step_result(ctx, result)`** (from `aigear.common.lifecycle_log`) publishes a `pipeline_step_result` lifecycle event with a structured `result` dict (e.g. `{"accuracy": 0.92, "rows": 1000}`). The concise timeline shows these values in **DETAIL** for OK steps. Pipelines are not required to call it; use it when you want key metrics visible without scanning raw JSON.
-
-**Flow**
-
-1. If `--run-id` is provided, query logs directly by `run_id` (or print a step timeline when `--format concise`).
-2. Otherwise discover run IDs for `--version` + `--run-date` (0/1/N branch):
-   - 0: exit with "no runs"
-   - 1: auto-select and query (or timeline)
-   - N: interactive selection, then query (or timeline)
-3. `--step` filters scope; default `all` does not filter. `--format concise` (default) prints the merged step timeline; `--format full` prints raw JSON.
-
-**Verification Checklist (post-deploy)**
-
-1. Trigger scheduler once, then filter Cloud Logging with `jsonPayload.event="run_context_initialized"` and verify `log_source=cloud_function` plus a non-empty `run_id`.
-2. Run `aigear-logs --version <v> --run-date <YYYY-MM-DD>` and confirm run discovery works.
-3. Query by source:
-   - `aigear-logs --run-id <id> --log-source cloud_function`
-   - `aigear-logs --run-id <id> --log-source ml_pipeline`
-   - or `aigear-logs --run-id <id> --log-source all` to print both sections in one run.
-4. Publish an invalid JSON message to the topic and verify:
-   - Cloud Function logs include `invalid_json_message`
-   - a terminal `task_invalid` error payload is published
-   - no new VM insert is triggered
-   - any follow-up error payload invocation exits at `vm_step_failed` without VM creation.
-5. After a VM/startup failure (e.g. `docker_image_not_found`), verify `vm_step_failed` in Cloud Logging includes `jsonPayload.run_id`, `log_source=cloud_function`, `exit_code`, and `docker_image` so `aigear-logs --run-id <id> --log-source cloud_function` shows the failure.
-6. After a step code failure (with `gcp.logging=false` is enough for lifecycle), verify `pipeline_step_failed` with `log_source=ml_pipeline` includes `error_message` and `error_type`; with `gcp.logging=true`, also expect per-module business ERROR logs.
+The timeline uses confirmed step events and exact commit evidence. VM creation alone leaves the step UNKNOWN. An explicit cancellation yields CANCELLED. A completed deployment step requires a separate service health check. Use [Troubleshooting pipeline logs](troubleshooting-logs.md) for event sources, incomplete timelines and conflicts.
