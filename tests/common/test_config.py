@@ -248,6 +248,12 @@ def test_generated_project_schema_uses_raw_shape_and_unified_validation(
     else:
         assert loaded.train_bucket.trash_retention_days == 30
         assert not hasattr(loaded, "bucket_name")
+        train = raw_config["aigear"]["gcp"]["bucket"]["train_bucket"]
+        assert loaded.train_bucket.keep_latest == 5
+        train["keep_latest"] = None
+        assert config.AppConfig.raw_as(model).aigear.gcp.bucket.train_bucket.keep_latest is None
+        train.pop("keep_latest")
+        assert config.AppConfig.raw_as(model).aigear.gcp.bucket.train_bucket.keep_latest is None
         source = raw_config["aigear"]["gcp"]["bucket"]
         source["train_bucket"].pop("trash_retention_days")
         assert config.AppConfig.raw_as(model).aigear.gcp.bucket.train_bucket.trash_retention_days == 30
@@ -295,3 +301,22 @@ def test_framework_schema_is_reproducible_from_template(tmp_path, raw_config):
             capture_output=True, text=True, timeout=30, check=True,
         )
         assert without_timestamp(generated.read_text(encoding="utf-8")) == without_timestamp(checked_in)
+
+
+@pytest.mark.parametrize("value", [True, False, 0, -1, 1.0, "2", {}, []])
+def test_keep_latest_strict(loader, raw_config, value):
+    raw_config["aigear"]["gcp"]["bucket"]["train_bucket"]["keep_latest"] = value
+    with pytest.raises(ValidationError, match="keep_latest"):
+        config.AppConfig.aigear()
+
+
+@pytest.mark.parametrize("value", [None, 1, 5])
+def test_keep_latest_optional(loader, raw_config, value):
+    source = raw_config["aigear"]["gcp"]["bucket"]
+    source["train_bucket"]["keep_latest"] = value
+    assert config.AppConfig.aigear().gcp.bucket.train_bucket.keep_latest == value
+    source["train_bucket"].pop("keep_latest")
+    assert config._load_bucket(source).train_bucket.keep_latest is None
+    source["release_bucket"]["keep_latest"] = 2
+    with pytest.raises(ValidationError, match="keep_latest"):
+        config._load_bucket(source)

@@ -6,7 +6,7 @@ import { existsSync, mkdtempSync, rmSync, readFileSync, writeFileSync } from 'no
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { CloudRunProtocol, GCSManifestStore, ExecutionConflict, OperationIncomplete, reconcileStoppedStep,
-  dispatchManagedTask } from '../../../src/aigear/infrastructure/gcp/function/asset_protocol.js';
+  dispatchManagedTask, validateWorkspaceV2 } from '../../../src/aigear/infrastructure/gcp/function/asset_protocol.js';
 import { sealSnapshots } from '../../../src/aigear/infrastructure/gcp/function/snapshot_protocol.js';
 
 // Load the real index.js, replacing only unavailable cloud SDK transports.
@@ -231,9 +231,14 @@ gcloud() {
   if [ "$1 $2 $3" = "pubsub topics publish" ]; then
     echo "PUBSUB:$6"
     [ "$FAIL_PUBLISH" = 0 ] || return 1
+  elif [ "$1 $2 $3" = "storage cat gs://train/running/v1/manifest.json" ]; then
+    echo '{"execution":{"keep_latest":2}}'
   elif [ "$1 $2 $3" = "compute instances delete" ]; then echo DELETED; fi
 }
-docker() { [ "$1" != "$FAIL_STAGE" ] || { echo simulated_error; return 7; }; }
+docker() {
+  if [[ "$*" == *aigear.management.retention* ]]; then echo RETIRE; return 9; fi
+  [ "$1" != "$FAIL_STAGE" ] || { echo simulated_error; return 7; }
+}
 curl() { echo projects/test/zones/zone-a; }
 sleep() { :; }
 hostname() { echo worker.test; }
@@ -253,6 +258,11 @@ python3() { "$AIGEAR_TEST_PYTHON" "$@"; }
         if (fail) assert.equal(payload.command_exit_code, 7);
         else assert.deepEqual(payload.next_tasks, []);
         assert.equal(result.stdout.includes('DELETED'), !publishFailure);
+        assert.equal(result.stdout.includes('RETIRE'), !fail && !publishFailure);
+        if (!fail && !publishFailure) {
+          assert.ok(result.stdout.indexOf('RETIRE') > result.stdout.indexOf('PUBSUB:'));
+          assert.match(result.stderr, /asset_auto_retire_failed/);
+        }
         assert.equal(result.status === 0, !fail && !publishFailure);
       }
     }
@@ -720,4 +730,28 @@ test('workspace validation failure leaves request records untouched', async () =
     store, publication, seal: async () => {}, createVM: assert.fail,
   }), ExecutionConflict);
   assert.equal(store.records.size, 0);
+});
+
+test('retention hook is restricted to the managed final VM and its selected environment', () => {
+  const params = { dockerImage: 'test/image', gpuFlag: '', pipelineCommand: 'run',
+    yamlPathInImage: '', nextMessage: '[]', topicName: 'topic', gkeCluster: '', gkeZone: '',
+    runId: task.run_id, runStartedAtUtc: task.run_started_at_utc, pipelineVersion: 'v1',
+    projectName: 'test', stepName: 'prepare' };
+  const assetContext = { ...task, venv: 'pl', owner_token: 'owner', step_attempt_token: 'attempt' };
+  assert.doesNotMatch(buildStartupScript(params), /management.retention/);
+  assert.doesNotMatch(buildStartupScript({ ...params, assetContext, nextMessage: '[{}]' }), /management.retention/);
+  const script = buildStartupScript({ ...params, assetContext });
+  assert.match(script, /pl\/bin\/python -m aigear\.management\.retention/);
+  assert.ok(script.indexOf('storage cat') > script.lastIndexOf('pubsub topics publish'));
+});
+
+test('cloud workspace rejects invalid retention settings before terminal release', async () => {
+  const store = new Store(), protocol = new CloudRunProtocol(store);
+  await protocol.dispatch(task);
+  store.commit();
+  validateWorkspaceV2(store.manifest);
+  for (const value of [true, 0, -3, 1.5, '5']) {
+    store.manifest.execution.keep_latest = value;
+    assert.throws(() => validateWorkspaceV2(store.manifest), ExecutionConflict);
+  }
 });

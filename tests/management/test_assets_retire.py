@@ -312,3 +312,138 @@ def test_reference_race_does_not_leave_pending_transfer(project, monkeypatch):
     assert not assets._ownership().read()[0].pending_operation
     assert assets.get(run).sealed
     assert assets.retire(2, dry_run=True).retained[-1].holders == ["reader/test"]
+
+
+def test_policy_precedence_and_reset(project):
+    assets, _, config, _ = project
+    assert assets.retire().reason == "retention_disabled"
+    assets._settings = config.gcp.bucket
+    train = assets._settings.train_bucket
+    train.trash_retention_days, train.keep_latest = 30, 2
+    assert len(assets.retire(dry_run=True).planned) == 1
+    assets.set_keep_latest(1)
+    assert len(assets.retire(dry_run=True).planned) == 2
+    assert not assets.retire(3, dry_run=True).planned
+    with pytest.raises(ValueError):
+        assets.set_keep_latest(True)
+    assert assets.retire(dry_run=True).keep_latest == 1
+    assets.set_keep_latest(None)
+    assert assets.retire(dry_run=True).keep_latest == train.keep_latest == 2
+    assert len(assets.list()) == 3
+
+
+def _train(assets, manager):
+    manager.get_local_path("x").write_bytes(b"new")
+    manager.upload("x")
+    return assets.register_snapshot()
+
+
+@pytest.mark.parametrize("configured,override,expected", [(None, None, 4), (2, None, 2), (3, 1, 1), (None, 2, 2)])
+def test_retire_only_after_success(project, configured, override, expected):
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = configured
+    with workflow_step("v1", "features", config, training_step="features"):
+        assets.set_keep_latest(override)
+        latest = _train(assets, manager)
+        assert len(assets.list()) == 4
+    assert len(assets.list()) == expected
+    assert latest.run_id in {item.run_id for item in assets.list()}
+    assert len(assets.list(include_trash=True)) == 4
+    assert assets._ownership().read()[0].execution.status == "succeeded"
+    assert assets.retire().reason == "retention_disabled"
+
+
+def test_auto_retire_failure_is_nonfatal(project, monkeypatch, caplog):
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = 1
+    def fail(*args):
+        raise RuntimeError("injected maintenance failure")
+    monkeypatch.setattr(Assets, "retire", fail)
+    with workflow_step("v1", "features", config, training_step="features"):
+        _train(assets, manager)
+    assert "asset_auto_retire_failed" in caplog.text
+    assert assets._ownership().read()[0].execution.status == "succeeded"
+    assert len(assets.list()) == 4
+
+
+def test_multistep_override_and_reset(project):
+    from aigear.common.asset_runtime import run_local_pipeline
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = 2
+    def execute(step):
+        if step == "features":
+            assets.set_keep_latest(1)
+            _train(assets, manager)
+        else:
+            assert assets.retire(dry_run=True).keep_latest == 1
+            assets.set_keep_latest(None)
+            assert assets.retire(dry_run=True).keep_latest == 2
+            assert len(assets.list()) == 4
+    run_local_pipeline("v1", config, ["features", "finish"], execute, training_step="features")
+    assert len(assets.list()) == 2
+
+
+def test_failed_successor_never_retires(project):
+    from aigear.common.asset_runtime import run_local_pipeline
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = 1
+    def execute(step):
+        if step == "features":
+            _train(assets, manager)
+        else:
+            raise RuntimeError("failed successor")
+    with pytest.raises(RuntimeError, match="failed successor"):
+        run_local_pipeline("v1", config, ["features", "finish"], execute, training_step="features")
+    assert len(assets.list()) == 4
+    assert not assets._snapshots(("trash",))
+
+
+def test_register_after_success_honors_run_override(project):
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = 3
+    with workflow_step("v1", "features", config, training_step="features"):
+        assets.set_keep_latest(1)
+        manager.get_local_path("x").write_bytes(b"delayed")
+        manager.upload("x")
+    assert len(assets.list()) == 3
+    latest = assets.register_snapshot(description="delayed")
+    assert [s.run_id for s in assets.list()] == [latest.run_id]
+
+
+def test_disabled_trash_never_schedules_retention(project):
+    assets, _, config, manager = project
+    config.gcp.bucket.train_bucket.trash_retention_days = None
+    with workflow_step("v1", "features", config, training_step="features"):
+        assets.set_keep_latest(1)
+        _train(assets, manager)
+    assert len(assets.list()) == 4
+    assert "keep_latest" not in assets._ownership().read()[0].execution.model_dump()
+
+
+def test_old_callback_cannot_retire_new_run(project):
+    from aigear.management.retention import retire_after_success
+    assets, _, config, manager = project
+    old, _ = assets._ownership().read()
+    with workflow_step("v1", "features", config, training_step="features"):
+        _train(assets, manager)
+    retire_after_success(assets._bucket, old, 1)
+    assert len(assets.list()) == 4
+
+
+def test_local_mode_never_creates_trash_from_policy(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assets = Assets("v1", bucket_name="train", bucket_on=False)
+    assets.set_keep_latest(1)
+    assert assets.retire().reason == "local_mode"
+    assert not (tmp_path / "asset").exists()
+
+
+def test_automatic_retire_keeps_referenced_snapshots(project):
+    from aigear.management.lineage import reference
+    assets, snapshots, config, manager = project
+    config.gcp.bucket.train_bucket.keep_latest = 1
+    protected = snapshots[0].run_id
+    reference(assets._bucket, "v1", protected, add="snapshot/v2/consumer")
+    with workflow_step("v1", "features", config, training_step="features"):
+        latest = _train(assets, manager)
+    assert {item.run_id for item in assets.list()} == {latest.run_id, protected}
