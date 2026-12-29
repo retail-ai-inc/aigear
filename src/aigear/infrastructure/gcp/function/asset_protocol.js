@@ -136,6 +136,7 @@ export function validateWorkspaceV2(manifest) {
   if (!run.owner_token || !Number.isFinite(Date.parse(run.run_started_at))
       || (run.current_step == null) !== (run.step_attempt_token == null)
       || (run.current_step != null && !positions.includes(run.current_step))
+      || (run.keep_latest != null && (!Number.isInteger(run.keep_latest) || run.keep_latest < 1))
       || !names(plan.replayable_steps ?? [])
       || Object.hasOwn(run, "requested_steps") || Object.hasOwn(run, "step_digests") || !plan.digest || !plan.executor
       || !names(run.expected_steps ?? []) || !names(run.output_steps ?? [])

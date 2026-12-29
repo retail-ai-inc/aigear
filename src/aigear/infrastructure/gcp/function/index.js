@@ -514,6 +514,23 @@ fi
     ? `gcloud pubsub topics publish '${esc(topicName)}' --message '${esc(managedMessage)}'`
     : `gcloud pubsub topics publish '${esc(topicName)}' --message '${esc(publishMessage)}'`;
 
+  // Only the final VM may run maintenance, after publishing the terminal callback.
+  // The Python entry point rechecks ownership and waits for successful sealing.
+  let retention = '';
+  if (assetContext && JSON.parse(nextMessage).length === 0) {
+    const venv = assetContext.venv;
+    if (venv) assertSafeShellArg(venv, 'venv');
+    const python = venv ? `{{VENVBASEDIR}}/${venv}/bin/python` : 'python';
+    const workspace = `gs://${assetContext.train_bucket}/running/${pipelineVersion}/manifest.json`;
+    retention = `
+if ! policy=$(gcloud storage cat '${esc(workspace)}' | python3 -c 'import json,sys; print((json.load(sys.stdin).get("execution") or {}).get("keep_latest") or "")'); then
+  echo '{"severity":"WARNING","event":"asset_retention_probe_failed"}' >&2
+elif [ -n "$policy" ]; then
+  docker run --rm ${dockerEnvArgs} '${esc(dockerImage)}' sh -c '${esc(python)} -m aigear.management.retention' ||
+    echo '{"severity":"WARNING","event":"asset_auto_retire_failed"}' >&2
+fi`;
+  }
+
   // gcloud and docker are already on PATH in the custom image — no sudo needed.
   // nextMessage is inlined as a literal string by the Cloud Function at script-generation
   // time — the esc() function ensures single-quote safety for shell injection.
@@ -544,6 +561,7 @@ ${managementCommit}
 rm -f "$error_log"
 # ── Notify next step and self-delete ──
 ${publishCommand}
+${retention}
 gcp_zone=$(curl -sf -H "Metadata-Flavor: Google" http://metadata.google.internal/computeMetadata/v1/instance/zone | cut -d/ -f4)
 sleep ${CONFIG.vm.sleepBeforeDelete}
 gcloud compute instances delete "$(hostname | cut -d. -f1)" --zone "$gcp_zone" --quiet
