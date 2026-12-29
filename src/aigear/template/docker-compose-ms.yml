@@ -4,7 +4,7 @@ services:
       context: .
       dockerfile: Dockerfile.ms
     # For local Kubernetes, set this to the image in grpc_deployment_local.yaml.
-    image: "${AIGEAR_MS_IMAGE:-${COMPOSE_PROJECT_NAME}-model_service}"
+    # image: "${AIGEAR_MS_IMAGE:-${COMPOSE_PROJECT_NAME}-model_service}"
     pull_policy: never
     working_dir: /ms
     ports:
