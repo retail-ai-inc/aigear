@@ -1,0 +1,14 @@
+[project]
+name = "aigear-common"
+version = "0.1.0"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "aigear=={{AIGEAR_VERSION}}"
+]
+
+[tool.uv]
+package = false
+environments = ["sys_platform == 'linux' and platform_machine == 'x86_64'"]
+
+[tool.uv.workspace]
+members = ["pl", "ms"]

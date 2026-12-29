@@ -1,0 +1,490 @@
+{
+  "assets/v1/49571da1bbef4156aa31e209fd765d4a_20261218T065216481326Z/manifest.json": {
+    "committed": true,
+    "included_steps": [
+      "fit"
+    ],
+    "location": "assets",
+    "manifest_type": "snapshot",
+    "pending_operation": null,
+    "pipeline_version": "v1",
+    "registered_at": "2026-12-18T06:52:16.893740Z",
+    "retired_at": null,
+    "revision": 1,
+    "run_id": "49571da1bbef4156aa31e209fd765d4a",
+    "run_started_at": "2026-12-18T06:52:16.481326Z",
+    "schema_version": 1,
+    "sealed": true,
+    "source_revision": 11,
+    "steps": {
+      "fit": {
+        "completed_at": "2026-12-18T06:52:16.787224Z",
+        "inputs": [],
+        "outputs": [
+          {
+            "crc32c": "oBbQUg==",
+            "generation": "1797576736477985317",
+            "path": "feature/nested/feature.bin",
+            "size": 1
+          },
+          {
+            "crc32c": "oBbQUg==",
+            "generation": "1797576736477985319",
+            "path": "training/training.bin",
+            "size": 1
+          }
+        ],
+        "producer_run_id": "49571da1bbef4156aa31e209fd765d4a",
+        "producer_step_revision": "c8012109189245b29ed17bf39226c22e",
+        "status": "succeeded"
+      }
+    },
+    "updated_at": "2026-12-18T06:52:17.104574Z"
+  },
+  "assets/v1/f75af937766148c3b335ae2d5e1c97a2_20261218T065217539861Z/manifest.json": {
+    "committed": true,
+    "included_steps": [
+      "fit"
+    ],
+    "location": "assets",
+    "manifest_type": "snapshot",
+    "pending_operation": null,
+    "pipeline_version": "v1",
+    "registered_at": "2026-12-18T06:52:17.994426Z",
+    "retired_at": null,
+    "revision": 1,
+    "run_id": "f75af937766148c3b335ae2d5e1c97a2",
+    "run_started_at": "2026-12-18T06:52:17.539861Z",
+    "schema_version": 1,
+    "sealed": true,
+    "source_revision": 34,
+    "steps": {
+      "fit": {
+        "completed_at": "2026-12-18T06:52:17.919223Z",
+        "inputs": [],
+        "outputs": [
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985346",
+            "path": "feature/nested/feature.bin",
+            "size": 1
+          },
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985348",
+            "path": "training/training.bin",
+            "size": 1
+          }
+        ],
+        "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+        "producer_step_revision": "f3424df0787d419689014e741050af98",
+        "status": "succeeded"
+      }
+    },
+    "updated_at": "2026-12-18T06:52:18.206478Z"
+  },
+  "backup/v1/manifest.json": {
+    "committed": true,
+    "files": [
+      {
+        "crc32c": "oBbQUg==",
+        "generation": "1797576737199908207",
+        "inputs": [],
+        "path": "feature.bin",
+        "producer_run_id": "49571da1bbef4156aa31e209fd765d4a",
+        "producer_step_revision": "c8012109189245b29ed17bf39226c22e",
+        "size": 1,
+        "source_object": {
+          "generation": "1797576736477985305",
+          "key": "running/v1/feature/nested/feature.bin"
+        },
+        "source_path": "feature/nested/feature.bin",
+        "step_name": "fit"
+      },
+      {
+        "crc32c": "oBbQUg==",
+        "generation": "1797576737199908208",
+        "inputs": [],
+        "path": "training.bin",
+        "producer_run_id": "49571da1bbef4156aa31e209fd765d4a",
+        "producer_step_revision": "c8012109189245b29ed17bf39226c22e",
+        "size": 1,
+        "source_object": {
+          "generation": "1797576736477985308",
+          "key": "running/v1/training/training.bin"
+        },
+        "source_path": "training/training.bin",
+        "step_name": "fit"
+      }
+    ],
+    "manifest_type": "release",
+    "pending_operation": null,
+    "pipeline_version": "v1",
+    "published_at": "2026-12-18T06:52:17.212021Z",
+    "restored_from": null,
+    "revision": 3,
+    "schema_version": 1,
+    "source_pipeline_version": "v1",
+    "steps": {},
+    "updated_at": "2026-12-18T06:52:18.613690Z"
+  },
+  "pending": {
+    "execution": {
+      "committed_steps": [
+        "fit"
+      ],
+      "current_step": "fit",
+      "expected_steps": [
+        "fit"
+      ],
+      "native_commit_worker": null,
+      "owner_token": "ec4468a4bb7b464bb68e9415db23319a",
+      "previous_step_attempt_token": null,
+      "previous_step_name": null,
+      "run_id": "f75af937766148c3b335ae2d5e1c97a2",
+      "run_started_at": "2026-12-18T06:52:17.539861Z",
+      "status": "succeeded",
+      "step_attempt_token": "1b42f2dc69ac4b5b82458e7462d13649",
+      "terminal_status": "succeeded",
+      "worker_token": null
+    },
+    "last_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+    "last_run_started_at": "2026-12-18T06:52:17.539861Z",
+    "latest_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+    "latest_run_started_at": "2026-12-18T06:52:17.539861Z",
+    "manifest_type": "workspace",
+    "pending_operation": {
+      "backup_manifest_generation": null,
+      "cleanup_targets": [],
+      "error": "OSError:candidate",
+      "executor_token": null,
+      "expected_targets": [
+        {
+          "generation": "1797576737199908210",
+          "key": "v1/feature.bin"
+        },
+        {
+          "generation": "1797576737199908211",
+          "key": "v1/training.bin"
+        },
+        {
+          "generation": "1797576737199908212",
+          "key": "v1/manifest.json"
+        }
+      ],
+      "extra_files": [],
+      "flatten_release_paths": false,
+      "kind": "rollback",
+      "operation_id": "99149d2c964040cf9852b2fd0e93a553",
+      "phase": "candidate",
+      "predecessor_operation_id": null,
+      "previous_targets": [
+        {
+          "manifest": {
+            "committed": true,
+            "files": [
+              {
+                "crc32c": "s0Yjpg==",
+                "generation": "1797576737199908210",
+                "inputs": [],
+                "path": "feature.bin",
+                "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+                "producer_step_revision": "f3424df0787d419689014e741050af98",
+                "size": 1,
+                "source_object": {
+                  "generation": "1797576736477985334",
+                  "key": "running/v1/feature/nested/feature.bin"
+                },
+                "source_path": "feature/nested/feature.bin",
+                "step_name": "fit"
+              },
+              {
+                "crc32c": "s0Yjpg==",
+                "generation": "1797576737199908211",
+                "inputs": [],
+                "path": "training.bin",
+                "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+                "producer_step_revision": "f3424df0787d419689014e741050af98",
+                "size": 1,
+                "source_object": {
+                  "generation": "1797576736477985337",
+                  "key": "running/v1/training/training.bin"
+                },
+                "source_path": "training/training.bin",
+                "step_name": "fit"
+              }
+            ],
+            "manifest_type": "release",
+            "pending_operation": null,
+            "pipeline_version": "v1",
+            "published_at": "2026-12-18T06:52:18.302641Z",
+            "restored_from": null,
+            "revision": 4,
+            "schema_version": 1,
+            "source_pipeline_version": "v1",
+            "steps": {},
+            "updated_at": "2026-12-18T06:52:18.847309Z"
+          },
+          "object": {
+            "generation": "1797576737199908212",
+            "key": "v1/manifest.json"
+          }
+        },
+        {
+          "manifest": {
+            "execution": {
+              "committed_steps": [
+                "fit"
+              ],
+              "current_step": "fit",
+              "expected_steps": [
+                "fit"
+              ],
+              "native_commit_worker": null,
+              "owner_token": "ec4468a4bb7b464bb68e9415db23319a",
+              "previous_step_attempt_token": null,
+              "previous_step_name": null,
+              "run_id": "f75af937766148c3b335ae2d5e1c97a2",
+              "run_started_at": "2026-12-18T06:52:17.539861Z",
+              "status": "succeeded",
+              "step_attempt_token": "1b42f2dc69ac4b5b82458e7462d13649",
+              "terminal_status": "succeeded",
+              "worker_token": null
+            },
+            "last_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+            "last_run_started_at": "2026-12-18T06:52:17.539861Z",
+            "latest_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+            "latest_run_started_at": "2026-12-18T06:52:17.539861Z",
+            "manifest_type": "workspace",
+            "pending_operation": null,
+            "pending_step": null,
+            "pipeline_version": "v1",
+            "reader_tokens": [],
+            "restored_from": null,
+            "revision": 50,
+            "schema_version": 1,
+            "steps": {
+              "fit": {
+                "completed_at": "2026-12-18T06:52:17.919223Z",
+                "inputs": [],
+                "outputs": [
+                  {
+                    "crc32c": "s0Yjpg==",
+                    "generation": "1797576736477985334",
+                    "path": "feature/nested/feature.bin",
+                    "size": 1
+                  },
+                  {
+                    "crc32c": "s0Yjpg==",
+                    "generation": "1797576736477985337",
+                    "path": "training/training.bin",
+                    "size": 1
+                  }
+                ],
+                "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+                "producer_step_revision": "f3424df0787d419689014e741050af98",
+                "status": "succeeded"
+              }
+            },
+            "updated_at": "2026-12-18T06:52:18.870444Z"
+          },
+          "object": {
+            "generation": "1797576736477985362",
+            "key": "running/v1/manifest.json"
+          }
+        }
+      ],
+      "progress": [],
+      "progress_revision": 3,
+      "release_path": "v1",
+      "retired_at": null,
+      "source": {
+        "manifest": {
+          "committed": true,
+          "files": [
+            {
+              "crc32c": "oBbQUg==",
+              "generation": "1797576737199908207",
+              "inputs": [],
+              "path": "feature.bin",
+              "producer_run_id": "49571da1bbef4156aa31e209fd765d4a",
+              "producer_step_revision": "c8012109189245b29ed17bf39226c22e",
+              "size": 1,
+              "source_object": {
+                "generation": "1797576736477985305",
+                "key": "running/v1/feature/nested/feature.bin"
+              },
+              "source_path": "feature/nested/feature.bin",
+              "step_name": "fit"
+            },
+            {
+              "crc32c": "oBbQUg==",
+              "generation": "1797576737199908208",
+              "inputs": [],
+              "path": "training.bin",
+              "producer_run_id": "49571da1bbef4156aa31e209fd765d4a",
+              "producer_step_revision": "c8012109189245b29ed17bf39226c22e",
+              "size": 1,
+              "source_object": {
+                "generation": "1797576736477985308",
+                "key": "running/v1/training/training.bin"
+              },
+              "source_path": "training/training.bin",
+              "step_name": "fit"
+            }
+          ],
+          "manifest_type": "release",
+          "pending_operation": null,
+          "pipeline_version": "v1",
+          "published_at": "2026-12-18T06:52:17.212021Z",
+          "restored_from": null,
+          "revision": 3,
+          "schema_version": 1,
+          "source_pipeline_version": "v1",
+          "steps": {},
+          "updated_at": "2026-12-18T06:52:18.613690Z"
+        },
+        "object": {
+          "generation": "1797576737199908209",
+          "key": "backup/v1/manifest.json"
+        }
+      },
+      "source_manifest_generation": null,
+      "started_at": "2026-12-18T06:52:18.933570Z",
+      "target": null,
+      "target_manifest_generation": "1797576737199908213"
+    },
+    "pending_step": null,
+    "pipeline_version": "v1",
+    "reader_tokens": [],
+    "restored_from": null,
+    "revision": 54,
+    "schema_version": 1,
+    "steps": {
+      "fit": {
+        "completed_at": "2026-12-18T06:52:17.919223Z",
+        "inputs": [],
+        "outputs": [
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985334",
+            "path": "feature/nested/feature.bin",
+            "size": 1
+          },
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985337",
+            "path": "training/training.bin",
+            "size": 1
+          }
+        ],
+        "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+        "producer_step_revision": "f3424df0787d419689014e741050af98",
+        "status": "succeeded"
+      }
+    },
+    "updated_at": "2026-12-18T06:52:19.064896Z"
+  },
+  "running/v1/manifest.json": {
+    "execution": {
+      "committed_steps": [
+        "fit"
+      ],
+      "current_step": "fit",
+      "expected_steps": [
+        "fit"
+      ],
+      "native_commit_worker": null,
+      "owner_token": "ec4468a4bb7b464bb68e9415db23319a",
+      "previous_step_attempt_token": null,
+      "previous_step_name": null,
+      "run_id": "f75af937766148c3b335ae2d5e1c97a2",
+      "run_started_at": "2026-12-18T06:52:17.539861Z",
+      "status": "succeeded",
+      "step_attempt_token": "1b42f2dc69ac4b5b82458e7462d13649",
+      "terminal_status": "succeeded",
+      "worker_token": null
+    },
+    "last_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+    "last_run_started_at": "2026-12-18T06:52:17.539861Z",
+    "latest_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+    "latest_run_started_at": "2026-12-18T06:52:17.539861Z",
+    "manifest_type": "workspace",
+    "pending_operation": null,
+    "pending_step": null,
+    "pipeline_version": "v1",
+    "reader_tokens": [],
+    "restored_from": null,
+    "revision": 50,
+    "schema_version": 1,
+    "steps": {
+      "fit": {
+        "completed_at": "2026-12-18T06:52:17.919223Z",
+        "inputs": [],
+        "outputs": [
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985334",
+            "path": "feature/nested/feature.bin",
+            "size": 1
+          },
+          {
+            "crc32c": "s0Yjpg==",
+            "generation": "1797576736477985337",
+            "path": "training/training.bin",
+            "size": 1
+          }
+        ],
+        "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+        "producer_step_revision": "f3424df0787d419689014e741050af98",
+        "status": "succeeded"
+      }
+    },
+    "updated_at": "2026-12-18T06:52:18.870444Z"
+  },
+  "v1/manifest.json": {
+    "committed": true,
+    "files": [
+      {
+        "crc32c": "s0Yjpg==",
+        "generation": "1797576737199908210",
+        "inputs": [],
+        "path": "feature.bin",
+        "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+        "producer_step_revision": "f3424df0787d419689014e741050af98",
+        "size": 1,
+        "source_object": {
+          "generation": "1797576736477985334",
+          "key": "running/v1/feature/nested/feature.bin"
+        },
+        "source_path": "feature/nested/feature.bin",
+        "step_name": "fit"
+      },
+      {
+        "crc32c": "s0Yjpg==",
+        "generation": "1797576737199908211",
+        "inputs": [],
+        "path": "training.bin",
+        "producer_run_id": "f75af937766148c3b335ae2d5e1c97a2",
+        "producer_step_revision": "f3424df0787d419689014e741050af98",
+        "size": 1,
+        "source_object": {
+          "generation": "1797576736477985337",
+          "key": "running/v1/training/training.bin"
+        },
+        "source_path": "training/training.bin",
+        "step_name": "fit"
+      }
+    ],
+    "manifest_type": "release",
+    "pending_operation": null,
+    "pipeline_version": "v1",
+    "published_at": "2026-12-18T06:52:18.302641Z",
+    "restored_from": null,
+    "revision": 4,
+    "schema_version": 1,
+    "source_pipeline_version": "v1",
+    "steps": {},
+    "updated_at": "2026-12-18T06:52:18.847309Z"
+  }
+}

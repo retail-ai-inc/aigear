@@ -3,16 +3,15 @@ services:
     build:
       context: .
       dockerfile: Dockerfile.ms
-#    image: ms_test:latest
+    # For local Kubernetes, set this to the image in grpc_deployment_local.yaml.
+    # image: "${AIGEAR_MS_IMAGE:-${COMPOSE_PROJECT_NAME}-model_service}"
+    pull_policy: never
     working_dir: /ms
     ports:
       - 50051:50051
-    command: |
-      sh -c "
-      $$VENV_MS/bin/aigear-task grpc --version logistic_regression &&
-      tail -f /dev/null
-      "
+    command: ["/opt/venv/ms/bin/aigear-task", "grpc", "--version", "pipeline_version_1"]
     volumes:
+      # Share the full asset tree, including hidden snapshot metadata.
       - .:/ms:rw
 
 # docker compose -f docker-compose-ms.yml up -d
