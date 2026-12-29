@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 from typing import Literal, Generic, TypeVar, overload
 from contextlib import nullcontext, contextmanager
@@ -71,6 +72,10 @@ class _FileIO:
     def _record(context, source):
         if context:
             manifest, generation = context.current()
+            for original in manifest.execution.retry_inputs:
+                if (original.kind == source.kind and getattr(original, "artifact", None) == source.artifact
+                        and original != source):
+                    raise ExecutionConflict("Input differs from the interrupted attempt", phase="input")
             if source not in manifest.pending_step.inputs:
                 if manifest.pending_step.prepared_at:
                     raise ExecutionConflict("Training inputs are frozen after registration")
@@ -271,6 +276,9 @@ class AssetManager(Assets, Generic[T]):
         with read_release_files(self._release_bucket, prefix, max_attempts=max_attempts) as group:
             if group.manifest.pipeline_version != self.pipeline_version:
                 raise IntegrityError("Unexpected release pipeline")
+            expected = os.environ.get("AIGEAR_RELEASE_ID")
+            if expected and group.manifest.operation_id != expected:
+                raise IntegrityError("Loaded release differs from deployment", phase="read")
             yield group
 
     def release_files_path(self, *names: str | Path, path=None, max_attempts=3):

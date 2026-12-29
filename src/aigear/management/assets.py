@@ -516,6 +516,9 @@ class Assets:
                     raise InvalidArtifact('Restore requires a complete sealed source', phase='restore')
                 for name in snapshot.steps:
                     valid_step(snapshot, name, self._bucket, meta.name.rsplit('/', 1)[0])
+                if workspace.execution:
+                    from .pipeline_runtime import archive
+                    archive(self._bucket, workspace)
                 previous = {member.path: member for member in workspace.committed_files()}
                 expected = {}
                 for member in [*workspace.committed_files(), *snapshot.committed_files()]:
@@ -600,7 +603,7 @@ class Assets:
         run = manifest.execution
         if not run or manifest.last_run_id != run.run_id:
             return False
-        requested = manifest.runtime.requested_steps if manifest.runtime else run.requested_steps
+        requested = manifest.runtime.requested_steps
         if not requested or run.training_step not in requested or run.training_step not in run.output_steps:
             return False
         prefix = requested[:requested.index(run.training_step) + 1]

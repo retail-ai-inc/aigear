@@ -50,6 +50,23 @@ def _load_raw(env_path: Path = ENV_PATH) -> dict:
 # ─── Unified config ──────────────────────────────────────────────────────────
 
 
+def validate_runtime(cfg):
+    options = cfg.get("runtime", {})
+    if not isinstance(options, dict) or set(options) - {"images", "input_version", "training_step", "auto_recover", "input_resolver"}:
+        raise ValueError("Unknown pipeline runtime setting")
+    for key in ("training_step", "input_version", "input_resolver"):
+        if key in options and (not isinstance(options[key], str) or not options[key].strip()):
+            raise ValueError(f"Invalid runtime {key}")
+    if "auto_recover" in options and type(options["auto_recover"]) is not bool:
+        raise ValueError("Invalid automatic recovery setting")
+    images = options.get("images", {})
+    if not isinstance(images, dict) or any(step not in cfg or not isinstance(image, str) or not image.strip()
+                                           for step, image in images.items()):
+        raise ValueError("Invalid step images")
+    if "idempotency_key" in cfg.get("scheduler", {}):
+        raise ValueError("Recurring jobs cannot reuse a constant idempotency key")
+
+
 class AppConfig:
     """
     Single entry point for all configuration access.
@@ -121,6 +138,7 @@ class AppConfig:
         if cfg is None:
             logger.warning(f"Pipeline version '{version}' not found in config.")
             return {}
+        validate_runtime(cfg)
         return cfg
 
     # ── Raw access ───────────────────────────────────────────────────────────
@@ -158,6 +176,9 @@ class AppConfig:
             logger.info(f"The 'env_schema' already exists: {output_path}.")
             return
 
+        if ENV_PATH.is_file():
+            for cfg in _load_raw(ENV_PATH).get("pipelines", {}).values():
+                validate_runtime(cfg)
         generate_schema(
             input_path=ENV_PATH,
             input_file_type=InputFileType.Json,

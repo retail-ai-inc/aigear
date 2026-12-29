@@ -158,8 +158,13 @@ def select(manager, version, asset_id, *, preview=False):
             if context:
                 current, generation = context.current()
                 intent = ReferenceIntent(version=version, asset_id=run, holder=holder)
-                if intent not in current.pending_step.reference_intents:
+                new_intent = intent not in current.pending_step.reference_intents
+                if new_intent:
                     current.pending_step.reference_intents.append(intent)
+                # Persist default selection before the first reference or download can fail.
+                if default or new_intent:
+                    if default and current.execution.retry_defaults.setdefault(version, run) != run:
+                        raise SnapshotConflict("Default snapshot changed during attempt")
                     context.ownership._write(current, generation, "reference-intent")
             reference(bucket, version, run, add=holder)
             if not context:

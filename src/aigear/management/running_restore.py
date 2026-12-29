@@ -65,7 +65,7 @@ def resume_running_restore(assets, operation):
         if current.runtime:
             from aigear.management.pipeline_runtime import archive
             archive(bucket, current)
-            current.schema_version, current.runtime = 1, None
+            current.runtime = None
         current.execution = current.pending_step = None
         if current.latest_run_started_at is None:
             current.latest_run_id, current.latest_run_started_at = source.run_id, source.run_started_at

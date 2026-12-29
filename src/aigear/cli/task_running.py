@@ -8,8 +8,15 @@ from aigear.common.lifecycle_log import emit_lifecycle_log
 from aigear.common.logger import Logging
 from aigear.common.loading_module import LoadModule
 from aigear.common.run_log_context import RunLogContext
-from aigear.common.asset_runtime import run_local_pipeline, workflow_step
+from aigear.common.asset_runtime import managed_worker, run_local_pipeline, workflow_step
 from aigear.service.grpc.grpc_service import grpc_service
+
+
+def _event(*args, **kwargs):
+    try:
+        emit_lifecycle_log(*args, **kwargs)
+    except Exception:
+        pass
 
 
 def run_workflow(pipeline_version: str, step_name: str) -> bool:
@@ -46,29 +53,33 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
             return False
 
         step_started_at: float | None = None
+        business_returned = False
         try:
-            if ctx:
-                step_started_at = time.monotonic()
-                emit_lifecycle_log("pipeline_step_started", ctx)
             with workflow_step(pipeline_version, step_name, aigear_config, training_step=pipeline_config.get("runtime", {}).get("training_step", "training"),
                                expected_steps=expected_steps) as execute:
+                if not execute:
+                    return True
+                if ctx:
+                    step_started_at = time.monotonic()
+                    _event("pipeline_step_started", ctx)
                 if execute:
                     function_module = LoadModule(module_path).load_module()
                     function_module(pipeline_version=pipeline_version)
+                    business_returned = True
             if ctx:
                 extra: dict[str, int] = {}
                 if step_started_at is not None:
                     extra["duration_ms"] = int(
                         (time.monotonic() - step_started_at) * 1000
                     )
-                emit_lifecycle_log(
+                _event(
                     "pipeline_step_finished",
                     ctx,
                     extra=extra or None,
                 )
             return True
         except Exception as e:
-            if ctx:
+            if ctx and step_started_at is not None:
                 extra = {
                     "error_message": str(e),
                     "error_type": type(e).__name__,
@@ -78,7 +89,8 @@ def run_workflow(pipeline_version: str, step_name: str) -> bool:
                     extra["duration_ms"] = int(
                         (time.monotonic() - step_started_at) * 1000
                     )
-                emit_lifecycle_log("pipeline_step_failed", ctx, extra=extra)
+                extra["failure_stage"] = "commit" if business_returned else "pipeline_step"
+                _event("pipeline_step_unconfirmed" if business_returned else "pipeline_step_failed", ctx, extra=extra)
             logger.error(f"Error while executing {module_path}: {e}")
             return False
     finally:
@@ -123,6 +135,8 @@ def get_argument() -> argparse.Namespace:
             mode.add_argument("--apply", action="store_true")
             mode.add_argument("--dry-run", action="store_true")
             command.add_argument("--plan-id")
+            if name == "recover":
+                command.add_argument("--verify-deployment", action="store_true")
 
     grpc_parser = subparsers.add_parser("grpc", help="Run a gRPC model service")
     grpc_parser.add_argument("--version", default="", help="Version of the pipeline")
@@ -140,6 +154,11 @@ def runtime_command(args):
 
     try:
         runtime = PipelineRuntime(args.version)
+        if args.subcommand in ("status", "resume", "inspect", "recover", "workflow"):
+            def resolve(version):
+                settings = PipelinesConfig.get_version_config(args.version).get("runtime", {})
+                return LoadModule(settings["input_resolver"]).load_module()(version)
+            runtime.input_resolver = resolve
         if args.subcommand == "status":
             result = runtime.status(args.run_id)
         elif args.subcommand == "history":
@@ -149,10 +168,10 @@ def runtime_command(args):
             if args.apply and settings.get("auto_recover") is not True:
                 raise OperationIncomplete("Automatic recovery disabled", phase="inspect")
             result = runtime.inspect(apply=args.apply)
-        elif args.subcommand == "resume" and runtime.config.gcp.bucket.on:
+        elif args.subcommand == "resume" and runtime.status(args.run_id).get("executor_type") == "cloud":
             result = runtime.resume(args.run_id, plan_id=args.plan_id)
         elif args.subcommand == "recover":
-            result = runtime.recover(args.run_id, plan_id=args.plan_id)
+            result = runtime.recover(args.run_id, plan_id=args.plan_id, verify_deployment=args.verify_deployment)
         else:
             revision = os.environ.get("AIGEAR_RUNTIME_REVISION")
             inputs = os.environ.get("AIGEAR_INPUT_VERSION")
@@ -182,7 +201,12 @@ def runtime_command(args):
                                             fingerprint=fingerprint, key=args.idempotency_key,
                                             replayable_steps=[step for step in requested
                                                               if config[step].get("runtime_replay") == "managed_pure"],
-                                            expected_steps=expected if args.step else None)
+                                            expected_steps=expected, scope=scope,
+                                            versions=dict(code_revision=revision, input_version=inputs,
+                                                          config_digest=digest(config),
+                                                          sources=resolve(inputs) if config.get("runtime", {}).get("input_resolver") else {},
+                                                          required_inputs={name: config[name]["external_inputs"] for name in requested
+                                                                           if config[name].get("external_inputs")}))
                 result = {"status": status}
         print(json.dumps(result, ensure_ascii=False, indent=None if getattr(args, "json", False) else 2))
         if args.subcommand == "workflow" and result["status"] != "succeeded":
@@ -205,9 +229,15 @@ def task_run() -> None:
         sys.path.insert(0, project_root)
 
     args = get_argument()
+    if managed_worker() and args.subcommand in ("workflow", "resume", "recover", "inspect"):
+        if args.subcommand != "workflow" or not args.step or getattr(args, "idempotency_key", None):
+            raise SystemExit(3)
+        if not run_workflow(args.version, args.step):
+            raise SystemExit(1)
+        return
     if args.subcommand in ("status", "history", "recover", "resume", "inspect") or (
         args.subcommand == "workflow" and (getattr(args, "idempotency_key", None)
-                                           or os.environ.get("AIGEAR_RUNTIME_REVISION"))
+                                           or (os.environ.get("AIGEAR_RUNTIME_REVISION") and os.environ.get("AIGEAR_INPUT_VERSION")))
     ):
         runtime_command(args)
     elif args.subcommand == "workflow":

@@ -28,6 +28,10 @@ def record_input(name, *, uri=None, version=None):
     context = active_context()
     manifest, generation = context.current()
     source = ExternalInput(name=sanitize(name), uri=sanitize(uri), version=sanitize(version))
+    plan = manifest.runtime
+    if plan and plan.action == "resume":
+        if not plan.versions or not source.version or plan.versions.sources.get(source.name) != source.version:
+            raise ExecutionConflict("External input does not match pinned source", phase="input")
     if source not in manifest.pending_step.inputs:
         if manifest.pending_step.prepared_at:
             raise ExecutionConflict("Training inputs are frozen after registration")
@@ -77,13 +81,13 @@ def finish_write(context, intent, meta):
     context.ownership._write(manifest, generation, "write-complete")
 
 
-def reconcile_writes(bucket, manifest):
+def reconcile_writes(bucket, manifest, *, preview=False):
     prefix = workspace_prefix(manifest.pipeline_version)
     for intent in list(manifest.pending_step.writes):
         try:
             meta = bucket.get_metadata(f"{prefix}/{intent.path}")
         except ObjectNotFound:
-            if getattr(bucket, "managed", False) and intent.expected_generation == "0":
+            if not preview and getattr(bucket, "managed", False) and intent.expected_generation == "0":
                 bucket._discard_reservation(f"{prefix}/{intent.path}", intent.write_id)
             if intent.expected_generation != "0":
                 raise OperationIncomplete("Prior output disappeared during write", phase="reconcile")
@@ -133,6 +137,13 @@ def _prepare_step(context):
     if manifest.pending_operation is not None:
         raise OperationIncomplete("A workspace operation must finish before step commit", phase="commit")
     pending = manifest.pending_step
+    plan = manifest.runtime
+    if plan.action == "resume" and plan.versions:
+        required = plan.versions.required_inputs.get(context.step, [])
+        observed = {item.name for item in pending.inputs if isinstance(item, ExternalInput)
+                    and item.version and item.version == plan.versions.sources.get(item.name)}
+        if not set(required).issubset(observed):
+            raise ExecutionConflict("Required external input was not confirmed", phase="input")
     if pending.writes:
         raise OperationIncomplete("Upload every requested output before committing", phase="commit")
     from aigear.management.asset_operations import verify_object

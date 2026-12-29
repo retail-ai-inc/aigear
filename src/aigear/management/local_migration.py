@@ -1,4 +1,4 @@
-"""Explicit offline import of one version from the 0.3.0 local store."""
+"""Offline storage-layout import. Only idle V2 workspaces are eligible."""
 from contextlib import closing
 from pathlib import Path
 import re
@@ -52,9 +52,8 @@ def migrate_local_assets(bucket_name: str, pipeline_version: str, *, project_dir
                 raise IntegrityError("Legacy manifest changed", phase="migration")
             if key == manifest_key(workspace):
                 manifest = WorkspaceManifest.from_json(data)
-                if (manifest.pending_step or manifest.reader_tokens or not manifest.execution
-                        or manifest.execution.status != "succeeded"):
-                    raise OperationIncomplete("A completed legacy run is required", phase="migration")
+                if (manifest.pending_step or manifest.reader_tokens or manifest.execution is not None):
+                    raise OperationIncomplete("An idle V2 workspace is required", phase="migration")
                 prefix = workspace
             else:
                 manifest = SnapshotManifest.from_json(data)

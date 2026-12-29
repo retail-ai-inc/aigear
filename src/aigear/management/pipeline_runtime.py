@@ -2,7 +2,9 @@
 import hashlib
 import json
 import os
+import re
 import socket
+import time
 from contextlib import closing
 from datetime import datetime, timezone
 from uuid import uuid4
@@ -15,10 +17,10 @@ from aigear.common.config import AigearConfig
 from aigear.common.schema.bucket_schema import ObjectNotFound, PreconditionFailed
 from aigear.db.bucket import LocalGCSMock
 from aigear.management.artifact_validity import valid_step
-from aigear.management.asset_errors import ExecutionConflict, OperationIncomplete
+from aigear.management.asset_errors import AssetError, ExecutionConflict, OperationIncomplete
 from aigear.management.asset_paths import identifier, workspace_prefix
 from aigear.management.managed_io import cleanup_failed_step, reconcile_writes
-from aigear.management.manifest import CloudExecutor, ProcessIdentity, RuntimePlan
+from aigear.management.manifest import CloudExecutor, RecoveryAudit, ProcessIdentity, RuntimePlan, RunSummary, WorkspaceManifest
 
 TERMINAL = {"succeeded", "failed"}
 
@@ -48,25 +50,73 @@ def stopped(executor):
     return process_stopped(executor) is True
 
 
+def business_digest(task):
+    message = {k: v for k, v in task.items() if k not in {"run_id", "run_started_at_utc", "idempotency_key",
+                                                          "owner_token", "worker_token", "step_attempt_token"}}
+    raw = json.dumps(message, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+    return hashlib.sha256(raw.encode()).hexdigest()
+
+
+def pinned(plan):
+    """A request digest alone cannot authorize replay."""
+    def fixed(value):
+        return bool(value and value.strip() and value.strip().lower() not in {"latest", "head", "main", "master"})
+
+    if isinstance(plan.executor, CloudExecutor):
+        return bool(plan.queue and len(plan.step_digests) == len(plan.requested_steps)
+                    and [item.get("step_name") for item in plan.queue] == plan.requested_steps
+                    and all(item.get("scope") == plan.scope and all(
+                        item.get(key) == plan.queue[0].get(key)
+                        for key in ("pipeline_version", "train_bucket", "training_step", "expected_steps", "input_version")
+                    ) for item in plan.queue)
+                    and [business_digest(item) for item in plan.queue] == plan.step_digests
+                    and all(isinstance(item.get("input_version"), str) and fixed(item["input_version"])
+                            and isinstance(item.get("docker_image"), str)
+                            and re.fullmatch(r".+@sha256:[0-9a-f]{64}", item.get("docker_image") or "")
+                            for item in plan.queue))
+    evidence = plan.versions
+    return bool(evidence and re.fullmatch(r"(?:[0-9a-f]{40}|[0-9a-f]{64})", evidence.code_revision or "") and fixed(evidence.input_version)
+                and re.fullmatch("[0-9a-f]{64}", evidence.config_digest or ""))
+
+
 def summary(manifest):
     run = manifest.execution
     plan = manifest.runtime
-    return dict(run_id=run.run_id, status=run.status, started_at=run.run_started_at.isoformat(),
-                scope=plan.scope if plan else "unknown",
-                requested_steps=plan.requested_steps if plan else run.requested_steps,
+    return dict(run_id=run.run_id, status=run.status, started_at=run.run_started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z"),
+                scope=plan.scope,
+                requested_steps=plan.requested_steps,
                 committed_steps=run.committed_steps, current_step=run.current_step,
-                attempt_no=plan.attempt_no if plan else None,
+                attempt_no=plan.attempt_no,
                 **({"delivery_operations": run.delivery_operations} if run.delivery_operations else {}))
 
 
 def read_summary(bucket, path):
     record = bucket.read_json(path)
-    if record["status"] not in TERMINAL or record["run_id"] != path.split("/")[-2]:
+    try:
+        result = RunSummary.model_validate(record)
+    except ValueError as exc:
+        raise ExecutionConflict("Invalid history record", phase="history") from exc
+    if result.run_id != path.split("/")[-2]:
         raise ExecutionConflict("Invalid history identity", phase="history")
-    return {field: record[field] for field in (
-        "run_id", "status", "started_at", "scope", "requested_steps", "committed_steps",
-        "current_step", "attempt_no"
-    )} | ({"delivery_operations": record["delivery_operations"]} if record.get("delivery_operations") else {})
+    return result.canonical()
+
+
+def read_run_result(bucket, version, run_id):
+    """Read exact evidence without probing executors or enumerating history."""
+    key = f"runtime/{identifier(version)}/runs/{identifier(run_id)}/summary.json"
+    try:
+        data = read_summary(bucket, key)
+        source = "summary"
+    except ObjectNotFound:
+        manifest = WorkspaceManifest.from_json(json.dumps(bucket.read_json(f"{workspace_prefix(version)}/manifest.json")))
+        if (manifest.schema_version != 2 or manifest.pipeline_version != version
+                or not manifest.execution or manifest.execution.run_id != run_id):
+            return None
+        data = summary(manifest)
+        source = "workspace"
+    return dict(source=source, pipeline_version=version, **{
+        field: data[field] for field in ("run_id", "status", "requested_steps", "committed_steps")
+    })
 
 
 def create_once(bucket, key, data):
@@ -78,20 +128,34 @@ def create_once(bucket, key, data):
 
 
 def archive(bucket, manifest):
+    from aigear.common.lifecycle_log import run_event
+    status = manifest.execution.status
+    if status not in TERMINAL:
+        raise ExecutionConflict("Active run cannot be archived", phase="archive")
+    try:
+        _archive(bucket, manifest)
+    except Exception:
+        run_event(manifest, "managed_run_" + status, archive_status="archive_pending")
+        raise
+    run_event(manifest, "managed_run_" + status, archive_status="archived")
+
+
+def _archive(bucket, manifest):
     run = manifest.execution
     if run.status not in TERMINAL:
         raise ExecutionConflict("Active run cannot be archived", phase="archive")
     key = f"runtime/{manifest.pipeline_version}/runs/{run.run_id}/summary.json"
     record = summary(manifest)
-    if isinstance(manifest.runtime.executor, CloudExecutor):
-        record["started_at"] = run.run_started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
     try:
         existing = read_summary(bucket, key)
     except ObjectNotFound:
-        create_once(bucket, key, record)
-    else:
-        if existing != record:
-            raise ExecutionConflict("Conflicting runtime summary", phase="archive")
+        try:
+            bucket.write_json(key, record, if_generation_match="0")
+            return
+        except (PreconditionFailed, OSError):
+            existing = read_summary(bucket, key)
+    if existing != record:
+        raise ExecutionConflict("Conflicting runtime summary", phase="archive")
 
 
 def request_status(owner, run_id, plan):
@@ -108,30 +172,42 @@ def request_status(owner, run_id, plan):
         return None
 
 
-def acquire_local(owner, requested, expected, scope, fingerprint, key=None, replayable_steps=(), training_step="training"):
+def acquire_local(owner, requested, expected, scope, fingerprint, key=None, replayable_steps=(), training_step="training", versions=None):
     run_id = uuid4().hex
+    # Windows wall time may have a coarser tick than a short local task.
+    # Wait only for a new identity. Never advance a stored request past the watermark.
+    watermark = owner.read()[0].latest_run_started_at
     started = datetime.now(timezone.utc)
+    if started == watermark:
+        time.sleep(0.02)
+        started = datetime.now(timezone.utc)
     if len(requested) != len(set(requested)):
         raise ValueError("Duplicate requested steps")
-    if key is not None and (not key or not fingerprint):
+    if key is not None and (not key or not fingerprint or not versions):
         raise ValueError("Request key and immutable plan are required")
-    if not fingerprint:
-        return owner.acquire(run_id, started, requested_steps=requested, training_step=training_step, expected_steps=expected)
-    if not isinstance(owner.bucket, LocalGCSMock):
-        raise OperationIncomplete("Local process evidence requires local storage", phase="plan")
+    if not requested or scope not in {"full", "single"} or (scope == "single" and len(requested) != 1):
+        raise ValueError("Invalid workflow scope")
+    if versions is not None:
+        from aigear.management.manifest import VersionEvidence
+        versions = VersionEvidence.model_validate(versions).model_dump()
+    fingerprint = fingerprint or digest([owner.pipeline_version, scope, requested, expected, training_step, versions])
     plan = RuntimePlan(scope=scope, requested_steps=requested, digest=fingerprint,
-                       executor=process_identity(), replayable_steps=list(replayable_steps))
+                       executor=process_identity(), versions=versions, replayable_steps=list(replayable_steps))
+    if key and not pinned(plan):
+        raise ValueError("Request key requires fixed code and input versions")
+    request_digest = digest([fingerprint, scope, requested, expected, training_step,
+                             plan.versions.model_dump() if plan.versions else None])
     if key:
         plan.request_ref = digest(key)
         prefix = f"runtime/{owner.pipeline_version}"
         path = f"{prefix}/requests/{plan.request_ref}.json"
-        record = dict(run_id=run_id, started_at=started.isoformat(), digest=fingerprint,
+        record = dict(run_id=run_id, started_at=started.isoformat(), digest=request_digest,
                       training_step=training_step, requested_steps=list(requested))
         try:
             owner.bucket.write_json(path, record, if_generation_match="0")
         except PreconditionFailed:
             record = owner.bucket.read_json(path)
-            if (record["digest"] != fingerprint or record.get("training_step", "training") != training_step
+            if (record["digest"] != request_digest or record.get("training_step", "training") != training_step
                     or record.get("requested_steps", list(requested)) != list(requested)):
                 raise ExecutionConflict("Request key reused with different plan", phase="request")
             run_id = identifier(record["run_id"])
@@ -169,7 +245,36 @@ def dispatch_receipt(bucket, manifest):
     plan.executor = receipt
 
 
-def diagnose(manifest, generation, config=None):
+def sources_match(manifest, resolver):
+    plan = manifest.runtime
+    versions = plan.versions
+    sources = versions.sources if versions else {}
+    for step, names in (versions.required_inputs if versions else {}).items():
+        if not set(names).issubset(sources):
+            return False
+        if step in manifest.execution.committed_steps:
+            record = manifest.steps.get(step)
+            if not record or record.producer_run_id != manifest.execution.run_id or not set(names).issubset(
+                    item.name for item in record.inputs if item.kind == "external"):
+                return False
+    records = [manifest.steps[name] for name in manifest.execution.committed_steps if name in manifest.steps]
+    if manifest.pending_step:
+        records.append(manifest.pending_step)
+    inputs = manifest.execution.retry_inputs + [item for record in records for item in record.inputs]
+    for item in inputs:
+        if item.kind == "external" and (not item.version or sources.get(item.name) != item.version):
+            return False
+    if not sources:
+        return True
+    if not callable(resolver):
+        return False
+    try:
+        return resolver(versions.input_version) == sources
+    except Exception:
+        return False
+
+
+def diagnose(manifest, generation, config=None, resolver=None):
     run = manifest.execution
     pending = manifest.pending_step
     operation = manifest.pending_operation
@@ -185,6 +290,9 @@ def diagnose(manifest, generation, config=None):
                     and operation.source.manifest.last_run_id == run.run_id)
     if operation:
         data["pending_operation_id"] = operation.operation_id
+    if pending and pending.deployment:
+        data["deployment_targets"] = [t.resource for t in pending.deployment.targets]
+        blockers.append("unresolved_external_write")
     if pending and pending.delivery_operation:
         data["delivery_operation"] = pending.delivery_operation
     if run and run.delivery_operations:
@@ -193,6 +301,8 @@ def diagnose(manifest, generation, config=None):
         blockers.append(f"pending_{operation.kind}")
     if manifest.reader_tokens:
         blockers.append("active_readers")
+    if manifest.runtime:
+        data["executor_type"] = "cloud" if isinstance(manifest.runtime.executor, CloudExecutor) else "local"
     if run and run.status not in TERMINAL:
         if run.terminal_status:
             phase = "finalizing"
@@ -205,16 +315,14 @@ def diagnose(manifest, generation, config=None):
         else:
             phase = "reserved"
         plan = manifest.runtime
-        if not plan:
-            blockers.append("legacy_executor_unknown")
-        elif plan.recovery_executor and not stopped(plan.recovery_executor):
+        if plan.recovery_executor and not stopped(plan.recovery_executor):
             blockers.append("recovery_executor_active_or_unknown")
         elif isinstance(plan.executor, CloudExecutor):
             from aigear.management.runtime_cloud import verified_stop
             evidence.extend([plan.executor.phase, plan.executor.vm_name])
             if not config or not verified_stop(plan.executor, config):
                 blockers.append("cloud_stop_unverified")
-            elif pending and (pending.writes or run.current_step == "model_service"):
+            elif pending and pending.writes:
                 blockers.append("unresolved_external_write")
             else:
                 evidence.append("cloud_instance_stopped")
@@ -226,7 +334,7 @@ def diagnose(manifest, generation, config=None):
             actions.append("recover")
             replay_safe = (isinstance(plan.executor, ProcessIdentity) and run.current_step in plan.replayable_steps
                            and run.current_step != "model_service" and not (pending and pending.prepared_at))
-            if not registration and not (pending and pending.delivery_operation) and not run.terminal_status and (not pending or replay_safe) and run.committed_steps != plan.requested_steps:
+            if pinned(plan) and sources_match(manifest, resolver) and not registration and not (pending and pending.delivery_operation) and not run.terminal_status and (not pending or replay_safe) and run.committed_steps != plan.requested_steps:
                 if isinstance(plan.executor, ProcessIdentity) or (plan.queue and run.current_step in run.committed_steps):
                     actions.append("resume")
     version = manifest.pipeline_version
@@ -239,8 +347,55 @@ def diagnose(manifest, generation, config=None):
                 updated_at=manifest.updated_at.isoformat() if generation != "0" else None)
 
 
+def _verify_resume_inputs(bucket, manifest, config):
+    run, plan = manifest.execution, manifest.runtime
+    if isinstance(plan.executor, CloudExecutor):
+        if any(item.get("pipeline_version") != manifest.pipeline_version
+               or item.get("train_bucket") != config.gcp.bucket.train_bucket.bucket_name
+               or item.get("expected_steps") != run.expected_steps
+               or item.get("training_step", "training") != run.training_step
+               for item in plan.queue):
+            raise ExecutionConflict("Cloud request no longer matches workspace", phase="resume")
+    from .lineage import validate_edge
+    from .manifest import ManagedInput, SnapshotInput
+    inputs = run.retry_inputs + (manifest.pending_step.inputs if manifest.pending_step else [])
+    for source in inputs:
+        if isinstance(source, SnapshotInput):
+            validate_edge(bucket, source)
+        elif isinstance(source, ManagedInput):
+            producer = valid_step(manifest, source.step_name, bucket, workspace_prefix(manifest.pipeline_version))
+            output = next((o for o in producer.outputs if o.path == source.artifact), None)
+            if not output or (producer.producer_run_id, producer.producer_step_revision, output.generation,
+                              output.size, output.crc32c) != (source.run_id, source.step_revision,
+                              source.observed_object.generation, source.size, source.crc32c):
+                raise ExecutionConflict("Running input changed", phase="resume")
+
+
+def _verify_outputs(bucket, manifest):
+    run = manifest.execution
+    run_id = run.run_id
+    if manifest.pending_step:
+        preview = manifest.model_copy(deep=True)
+        reconcile_writes(bucket, preview, preview=True)
+        for output in preview.pending_step.outputs:
+            try:
+                meta = bucket.get_metadata(f"{workspace_prefix(manifest.pipeline_version)}/{output.path}")
+            except ObjectNotFound:
+                continue
+            if meta.generation != output.generation:
+                raise ExecutionConflict("Interrupted output changed", phase="recovery")
+    for step in run.output_steps:
+        if step in run.committed_steps and step in manifest.steps:
+            record = valid_step(manifest, step, bucket, workspace_prefix(manifest.pipeline_version))
+            if record.producer_run_id != run_id:
+                raise ExecutionConflict("Stale step", phase="recovery")
+        else:
+            raise ExecutionConflict("Missing production record", phase="recovery")
+
+
 class PipelineRuntime:
-    def __init__(self, version, config=None):
+    def __init__(self, version, config=None, *, input_resolver=None):
+        self.input_resolver = input_resolver
         self.version = identifier(version)
         self.config = config or AigearConfig.get_config()
         self.prefix = f"runtime/{self.version}/runs"
@@ -255,10 +410,24 @@ class PipelineRuntime:
                 record = read_summary(bucket, f"{self.prefix}/{identifier(run_id)}/summary.json")
                 return dict(record, source="history", allowed_actions=[])
             dispatch_receipt(bucket, manifest)
-            data = diagnose(manifest, generation, self.config)
+            data = diagnose(manifest, generation, self.config, self.input_resolver)
+            if data["allowed_actions"]:
+                try:
+                    _verify_outputs(bucket, manifest)
+                except (AssetError, OSError):
+                    data.update(blockers=["unverified_output"], allowed_actions=[], next_command=None)
+                if "resume" in data["allowed_actions"]:
+                    try:
+                        _verify_resume_inputs(bucket, manifest, self.config)
+                    except (AssetError, OSError):
+                        data.update(allowed_actions=["recover"], resume_blockers=["unverified_input"],
+                                    next_command=f"aigear-task recover --version {self.version} "
+                                                 f"--run-id {data['run_id']} --dry-run")
             if manifest.runtime and data["status"] in TERMINAL and not data["blockers"]:
                 try:
-                    read_summary(bucket, f"{self.prefix}/{data['run_id']}/summary.json")
+                    record = read_summary(bucket, f"{self.prefix}/{data['run_id']}/summary.json")
+                    if record != summary(manifest):
+                        raise ExecutionConflict("Conflicting runtime summary", phase="history")
                 except ObjectNotFound:
                     data.update(phase="archive_pending", allowed_actions=["recover"],
                                 next_command=f"aigear-task recover --version {self.version} "
@@ -276,7 +445,11 @@ class PipelineRuntime:
                     record = read_summary(bucket, item.name)
                     records[record["run_id"]] = dict(record, source="history")
             if manifest.execution:
-                records[manifest.execution.run_id] = dict(summary(manifest), source="workspace")
+                current = summary(manifest)
+                archived = records.get(manifest.execution.run_id)
+                if archived and archived != dict(current, source="history"):
+                    raise ExecutionConflict("Conflicting runtime summary", phase="history")
+                records[manifest.execution.run_id] = dict(current, source="workspace")
             rows = sorted(records.values(), key=lambda row: datetime.fromisoformat(row["started_at"]),
                           reverse=True)
             if before:
@@ -312,13 +485,16 @@ class PipelineRuntime:
             return dict(state, blockers=["automatic_recovery_backoff"])
         return self._operate(preview["action"], run_id, preview["plan_id"], automatic=True)
 
-    def recover(self, run_id, *, plan_id=None):
-        return self._operate("recover", run_id, plan_id)
+    def recover(self, run_id, *, plan_id=None, verify_deployment=False):
+        return self._operate("recover", run_id, plan_id, verify_deployment=verify_deployment)
 
     def resume(self, run_id, *, fingerprint=None, execute=None, plan_id=None):
         return self._operate("resume", run_id, plan_id, fingerprint, execute)
 
-    def _operate(self, action, run_id, plan_id, fingerprint=None, execute=None, *, automatic=False):
+    def _operate(self, action, run_id, plan_id, fingerprint=None, execute=None, *, automatic=False, verify_deployment=False):
+        from aigear.common.asset_runtime import managed_worker
+        if managed_worker():
+            raise ExecutionConflict("Worker cannot take over an execution", phase="recovery")
         with self._bucket(readonly=plan_id is None) as bucket:
             owner = RunOwnership(bucket, self.version)
             manifest, generation = owner.read()
@@ -326,7 +502,7 @@ class PipelineRuntime:
             if not run or run.run_id != identifier(run_id):
                 raise ExecutionConflict("Run changed", phase="recovery")
             dispatch_receipt(bucket, manifest)
-            data = diagnose(manifest, generation, self.config)
+            data = diagnose(manifest, generation, self.config, self.input_resolver)
             plan = manifest.runtime
             if run.status in TERMINAL and plan:
                 archive_id = digest([self.version, run_id, generation, "archive"])
@@ -341,36 +517,45 @@ class PipelineRuntime:
                     raise ExecutionConflict("Expired archive plan", phase="archive")
                 archive(bucket, manifest)
                 return data
+            matched = None
+            if verify_deployment and data["blockers"] == ["unresolved_external_write"]:
+                from .runtime_cloud import deployment_evidence
+                intent = manifest.pending_step.deployment
+                expected_attempt = hashlib.sha256(run.step_attempt_token.encode()).hexdigest()[:12]
+                if (not intent or run.current_step != "model_service" or run.terminal_status
+                        or "cloud_instance_stopped" not in data["evidence"]
+                        or intent.run_id != run_id or intent.attempt_id != expected_attempt):
+                    raise OperationIncomplete("Cannot verify deployment identity", phase="deployment")
+                try:
+                    matched = deployment_evidence(intent, self.config, self.version)
+                except Exception as exc:
+                    if plan_id:
+                        raise OperationIncomplete("Deployment remains unresolved", phase="deployment") from exc
+                    return dict(data, reason=type(exc).__name__,
+                                next_command=f"aigear-task recover --version {self.version} --run-id {run_id} "
+                                             "--verify-deployment --dry-run")
+                if not matched or len(matched) != len(intent.targets):
+                    raise OperationIncomplete("Partial deployment evidence", phase="deployment")
+                data.update(checked_resources=matched, blockers=[], allowed_actions=["recover"])
+                data["evidence"].append("deployment_verified")
             if action not in data["allowed_actions"]:
                 raise OperationIncomplete("Recovery requires verified stop", phase="recovery")
             cloud = isinstance(plan.executor, CloudExecutor)
-            if cloud == isinstance(bucket, LocalGCSMock):
+            if cloud and isinstance(bucket, LocalGCSMock):
                 raise OperationIncomplete("Executor backend mismatch", phase="recovery")
             if action == "resume" and not cloud and (plan.digest != fingerprint or not callable(execute)):
                 raise ExecutionConflict("Execution plan changed", phase="resume")
-            complete = run.committed_steps == plan.requested_steps
+            if action == "resume":
+                _verify_resume_inputs(bucket, manifest, self.config)
+            complete = run.committed_steps + ([run.current_step] if matched else []) == plan.requested_steps
+            if matched and not complete and (not pinned(plan) or not sources_match(manifest, self.input_resolver)):
+                raise OperationIncomplete("Non-final deployment requires a verified handoff", phase="deployment")
             outcome = run.terminal_status or ("succeeded" if complete else "failed")
-            if manifest.pending_step:
-                reconcile_writes(bucket, manifest)
-                for output in manifest.pending_step.outputs:
-                    try:
-                        meta = bucket.get_metadata(f"{workspace_prefix(self.version)}/{output.path}")
-                    except ObjectNotFound:
-                        continue
-                    if meta.generation != output.generation:
-                        raise ExecutionConflict("Interrupted output changed", phase="recovery")
-            if outcome == "succeeded" or action == "resume":
-                for step in run.output_steps:
-                    if step in run.committed_steps and step in manifest.steps:
-                        record = valid_step(manifest, step, bucket, workspace_prefix(self.version))
-                        if record.producer_run_id != run_id:
-                            raise ExecutionConflict("Stale step", phase="recovery")
-                    else:
-                        raise ExecutionConflict("Missing production record", phase="recovery")
+            _verify_outputs(bucket, manifest)
             pending = manifest.pending_step.model_dump(mode="json") if manifest.pending_step else None
             token = digest(["runtime-v2", self.config.gcp.bucket.train_bucket.bucket_name, self.version,
                             run_id, generation, action, plan.model_dump(mode="json"), run.step_attempt_token,
-                            pending, data["evidence"]])
+                            pending, data["evidence"], matched])
             now = datetime.now(timezone.utc)
             if plan_id is None:
                 elapsed = (now - plan.auto_started_at).total_seconds() if plan.auto_started_at else 0
@@ -384,36 +569,68 @@ class PipelineRuntime:
             if automatic:
                 plan.auto_started_at = plan.auto_started_at or now
                 plan.auto_attempts += 1
-            if cloud:
-                plan.recovery_executor = process_identity()
-            else:
-                plan.executor = process_identity()
+            def ensure_audit(audit):
+                key = f"{self.prefix}/{run_id}/operations/{audit.operation_id}.json"
+                create_once(bucket, key, audit.model_dump(mode="json"))
+
+            if plan.recovery_audit:
+                ensure_audit(plan.recovery_audit)
+            retry_handoff = cloud and action == plan.action == "resume" and plan.recovery_executor
+            plan.recovery_executor = process_identity()
+            plan.recovery_audit = RecoveryAudit(
+                operation_id=token, previous_operation=plan.operation_id, previous_owner_digest=digest(run.owner_token),
+                attempt_id=hashlib.sha256(run.step_attempt_token.encode()).hexdigest()[:12] if run.step_attempt_token else None,
+                plan_id=token, taken_at=now, details=dict(action=action, evidence=data["evidence"], generation=generation,
+                    automatic=automatic, resources=matched, operator=digest([socket.gethostname(), os.getpid()])))
             plan.operation_id, plan.action = token, action
-            run.owner_token = uuid4().hex
+            if not retry_handoff:
+                run.owner_token = uuid4().hex
             run.worker_token = None
-            if action == "recover":
+            if action == "recover" and not matched:
                 run.terminal_status = outcome
             if manifest.pending_operation:
                 manifest.pending_operation.progress_revision += 1
             owner._write(manifest, generation, "recover-acquire")
+            ensure_audit(plan.recovery_audit)
+            manifest, generation = owner.read()
+            run = owner._owned(manifest, run_id, run.owner_token, run.current_step, run.step_attempt_token)
+            if manifest.runtime.operation_id != token:
+                raise ExecutionConflict("Recovery operation changed", phase="recovery")
+            if matched:
+                if deployment_evidence(manifest.pending_step.deployment, self.config, self.version) != matched:
+                    raise ExecutionConflict("Deployment evidence changed", phase="deployment")
+                run.committed_steps.append(run.current_step)
+                run.status, run.terminal_status = ("finalizing", "succeeded") if complete else ("waiting", None)
+                manifest.pending_step = None
+                owner._write(manifest, generation, "deployment-confirmed")
+                if not complete:
+                    return dict(data, phase="handoff_pending", allowed_actions=[], next_command=None)
             if manifest.pending_operation:
                 from .assets import Assets
                 Assets._from_bucket(self.version, bucket)._resume_register(manifest.pending_operation)
                 manifest, generation = owner.read()
                 run = owner._owned(manifest, run_id, run.owner_token, run.current_step, run.step_attempt_token)
-            audit = f"{self.prefix}/{run_id}/operations/{token}.json"
-            create_once(bucket, audit, dict(action=action, evidence=data["evidence"], generation=generation,
-                                            automatic=automatic, timestamp=now.isoformat(),
-                                            operator=digest([socket.gethostname(), os.getpid()])))
             if manifest.pending_step:
                 self._cleanup(owner, run, retry=action == "resume")
             if action == "resume" and cloud:
                 from aigear.management.runtime_cloud import publish_successor
-                publish_successor(self.config, manifest)
+                try:
+                    publish_successor(self.config, manifest)
+                except Exception:
+                    current, _ = owner.read()
+                    successor = owner._owned(current, run_id, run.owner_token)
+                    if successor.step_attempt_token == run.step_attempt_token:
+                        raise
                 return dict(data, phase="handoff_submitted", allowed_actions=[], next_command=None)
             if action == "resume":
                 from aigear.common.asset_runtime import execute_remaining
-                execute_remaining(owner, run, plan.requested_steps, execute)
+                def checked_execute(step):
+                    current, _ = owner.read()
+                    if not sources_match(current, self.input_resolver):
+                        raise ExecutionConflict("Input source changed", phase="resume")
+                    execute(step)
+
+                execute_remaining(owner, run, plan.requested_steps, checked_execute)
             else:
                 owner.finalize(run_id, run.owner_token, run.current_step, run.step_attempt_token,
                                succeeded=outcome == "succeeded", seal=lambda m: seal_run(bucket, m))
@@ -430,8 +647,15 @@ class PipelineRuntime:
         from .lineage import queue_cleanup, drain
         from .manifest import SnapshotInput
         if retry:
-            manifest.execution.retry_defaults = {edge.version: edge.asset_id for edge in manifest.pending_step.inputs
-                                                 if isinstance(edge, SnapshotInput) and edge.default_selection}
+            manifest.execution.retry_defaults.update({
+                edge.version: edge.asset_id for edge in manifest.pending_step.inputs
+                if isinstance(edge, SnapshotInput) and edge.default_selection
+            })
+            for edge in manifest.pending_step.inputs:
+                if edge not in manifest.execution.retry_inputs:
+                    manifest.execution.retry_inputs.append(edge)
+            manifest.execution.retry_references = manifest.pending_step.reference_intents
+            manifest.pending_step.reference_intents = []
         queue_cleanup(manifest, failed=True)
         cleanup_failed_step(owner.bucket, manifest)
         manifest.pending_step = None

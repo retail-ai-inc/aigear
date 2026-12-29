@@ -1,4 +1,4 @@
-"""Version-one asset data contracts; no storage or execution side effects.
+"""Runtime V2 workspace and independent asset data contracts; no storage or execution side effects.
 
 Production revisions are opaque immutable strings. Manifest revisions are local
 nonnegative counters and must never be used as production identities.
@@ -134,6 +134,8 @@ class ReferenceIntent(Contract):
 class Execution(Contract):
     reference_cleanup: List[ReferenceIntent] = Field(default_factory=list)
     retry_defaults: Dict[Identifier, Identifier] = Field(default_factory=dict)
+    retry_references: List[ReferenceIntent] = Field(default_factory=list)
+    retry_inputs: List[Input] = Field(default_factory=list)
     delivery_operations: Dict[Text, Identifier] = Field(default_factory=dict)
     run_id: Identifier
     run_started_at: UTCTime
@@ -141,7 +143,6 @@ class Execution(Contract):
     status: Literal["running", "waiting", "succeeded", "failed", "finalizing"]
     current_step: Optional[Text] = None
     step_attempt_token: Optional[Text] = None
-    requested_steps: Optional[List[Text]] = None
     training_step: Text = "training"
     output_steps: List[Text] = Field(default_factory=list)
     expected_steps: List[Text] = Field(default_factory=list)
@@ -160,10 +161,6 @@ class Execution(Contract):
         _unique(self.output_steps, "output steps")
         if not set(self.output_steps).issubset(self.committed_steps):
             raise ValueError("Uncommitted output steps")
-        if self.requested_steps is not None:
-            _unique(self.requested_steps, "requested steps")
-            if self.committed_steps != self.requested_steps[:len(self.committed_steps)]:
-                raise ValueError("Invalid execution prefix")
         _unique(self.expected_steps, "expected execution steps")
         _unique(self.committed_steps, "committed execution steps")
         return self
@@ -175,7 +172,28 @@ class PendingWrite(Contract):
     write_id: Text
 
 
+class DeploymentTarget(Contract):
+    namespace: Text
+    resource: Text
+    config_digest: Text
+    images: List[Text] = Field(default_factory=list)
+
+
+class DeploymentIntent(Contract):
+    location: Text
+    run_id: Identifier
+    attempt_id: Text
+    targets: List[DeploymentTarget] = Field(min_length=1)
+    apply_result: Optional[Literal["applied", "unknown"]] = None
+    project: Text
+    cluster: Text
+    namespace: Text
+    resource: Text
+    manifest_digest: Text
+
+
 class PendingStep(Contract):
+    deployment: Optional[DeploymentIntent] = None
     prepared_at: Optional[UTCTime] = None
     production_revision: Optional[Identifier] = None
     reference_intents: List[ReferenceIntent] = Field(default_factory=list)
@@ -338,7 +356,27 @@ class CloudExecutor(Contract):
     instance_id: Optional[Text] = None
 
 
+class VersionEvidence(Contract):
+    code_revision: Optional[Text] = None
+    input_version: Optional[Text] = None
+    config_digest: Optional[Text] = None
+    sources: Dict[Text, Text] = Field(default_factory=dict)
+    required_inputs: Dict[Text, List[Text]] = Field(default_factory=dict)
+
+
+class RecoveryAudit(Contract):
+    operation_id: Identifier
+    previous_operation: Optional[Identifier] = None
+    attempt_id: Optional[Text] = None
+    details: dict = Field(default_factory=dict)
+    previous_owner_digest: Text
+    plan_id: Text
+    taken_at: UTCTime
+
+
 class RuntimePlan(Contract):
+    versions: Optional[VersionEvidence] = None
+    recovery_audit: Optional[RecoveryAudit] = None
     scope: Literal["full", "single"]
     requested_steps: List[Text] = Field(min_length=1)
     digest: Text
@@ -355,23 +393,53 @@ class RuntimePlan(Contract):
     action: Optional[Literal["recover", "resume"]] = None
 
 
+class RunSummary(Contract):
+    run_id: Identifier
+    started_at: UTCTime
+    scope: Literal["full", "single"]
+    status: Literal["succeeded", "failed"]
+    requested_steps: List[Text] = Field(min_length=1)
+    committed_steps: List[Text]
+    current_step: Optional[Text] = None
+    attempt_no: Counter
+    delivery_operations: Dict[Text, Identifier] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def validate_result(self):
+        _unique(self.requested_steps, "requested steps")
+        if self.scope == "single" and len(self.requested_steps) != 1:
+            raise ValueError("Invalid single step")
+        if self.committed_steps != self.requested_steps[:len(self.committed_steps)]:
+            raise ValueError("Invalid summary prefix")
+        if self.status == "succeeded" and self.requested_steps != self.committed_steps:
+            raise ValueError("Incomplete success")
+        return self
+
+    def canonical(self):
+        result = self.model_dump(mode="json")
+        result["started_at"] = self.started_at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+        if not self.delivery_operations:
+            result.pop("delivery_operations")
+        return result
+
+
 class WorkspaceManifest(Manifest):
-    schema_version: Literal[1, 2] = 1
+    schema_version: Literal[2] = 2
     runtime: Optional[RuntimePlan] = None
 
     @field_validator("schema_version", mode="before")
     @classmethod
     def known_version(cls, value):
-        if type(value) is not int or value not in (1, 2):
+        if type(value) is not int or value != 2:
             raise ValueError("Unsupported workspace schema")
         return value
 
-    @model_serializer(mode="wrap")
-    def serialize_workspace(self, handler):
-        data = handler(self)
-        if self.schema_version == 1:
-            data.pop("runtime", None)
-        return data
+    @classmethod
+    def from_json(cls, data):
+        result = super().from_json(data)
+        if not {"schema_version", "manifest_type", "steps"}.issubset(result.model_fields_set):
+            raise IntegrityError("Missing workspace identity")
+        return result
 
     manifest_type: Literal["workspace"] = "workspace"
     last_run_id: Optional[Identifier] = None
@@ -386,9 +454,7 @@ class WorkspaceManifest(Manifest):
 
     @model_validator(mode="after")
     def validate_run_context(self):
-        if self.runtime and self.execution and self.execution.requested_steps is not None:
-            raise ValueError("Duplicate execution plan")
-        if (self.schema_version == 2) != (self.runtime is not None):
+        if bool(self.execution) != bool(self.runtime):
             raise ValueError("Workspace version and runtime plan disagree")
         if self.runtime:
             plan = self.runtime
@@ -401,6 +467,17 @@ class WorkspaceManifest(Manifest):
                     and not set(plan.requested_steps).issubset(self.execution.expected_steps)):
                 raise ValueError("Requested steps must belong to project configuration")
             run = self.execution
+            _unique(plan.replayable_steps, "replayable steps")
+            pos = len(run.committed_steps)
+            valid = plan.requested_steps[pos:pos + 1]
+            if run.status != "running":
+                valid += run.committed_steps[-1:]
+            if run.current_step is not None and run.current_step not in valid:
+                raise ValueError("Attempt outside execution prefix")
+            if run.status in {"running", "waiting"} and run.terminal_status == "succeeded" and plan.action != "recover":
+                raise ValueError("Active run has a terminal outcome")
+            if plan.step_digests and len(plan.step_digests) != len(plan.requested_steps):
+                raise ValueError("Incomplete step digests")
             if run.status == "running" and self.pending_step is None:
                 raise ValueError("Running attempt has no pending step")
             if run.status == "finalizing" and run.terminal_status is None:
@@ -421,6 +498,9 @@ class WorkspaceManifest(Manifest):
             if (run is None) != (started is None):
                 raise ValueError("Run ID and start time must be recorded together")
         if self.pending_step is not None:
+            intent = self.pending_step.deployment
+            if intent and (intent.run_id != self.pending_step.run_id or self.pending_step.step_name != "model_service"):
+                raise ValueError("Deployment does not match attempt")
             step, execution = self.pending_step, self.execution
             if execution is None or execution.status != "running" or (
                 step.run_id, step.step_name, step.step_attempt_token
