@@ -3,7 +3,7 @@ options:
   logging: CLOUD_LOGGING_ONLY   # Write logs to Cloud Logging only, not GCS
 
 # Required substitutions (configure in Cloud Build trigger or via --substitutions):
-#   _ENVIRONMENT  : staging | production                                        (= aigear.gcp.environment)
+#   _ENVIRONMENT  : staging | production                                       (= environment)
 #   _KMS_KEYRING  : KMS key ring name                                          (= aigear.gcp.kms.keyring_name)
 #   _KMS_KEY      : KMS crypto key name used to decrypt env.bin                (= aigear.gcp.kms.key_name)
 #   _REPOSITORY   : Artifact Registry repository name                          (= aigear.gcp.artifacts.repository_name)
@@ -40,6 +40,8 @@ steps:
 - name: 'gcr.io/cloud-builders/docker'
   id: 'docker-build-ms'
   waitFor: ['kms-decrypt']
+  env:
+    - 'DOCKER_BUILDKIT=1'
   args:
     - build
     - -f
@@ -54,6 +56,8 @@ steps:
 - name: 'gcr.io/cloud-builders/docker'
   id: 'docker-build-pl'
   waitFor: ['kms-decrypt']
+  env:
+    - 'DOCKER_BUILDKIT=1'
   args:
     - build
     - -f
