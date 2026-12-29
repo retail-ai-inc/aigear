@@ -184,9 +184,13 @@ aigear-scheduler <command> --version VERSION [--step_names STEPS] [--scope full|
 | Argument | Default | Description |
 |---|---|---|
 | `--version` | — | Pipeline version (required for all commands) |
-| `--step_names` | — | Comma-separated step names, e.g. `fetch_data,preprocessing,training` (required for `--create` / `--update`) |
+| `--step_names` | — | Required for `--create` and `--update`. List unique steps in execution order, e.g. `fetch_data,preprocessing,training`. Omit spaces around commas because the CLI preserves whitespace. |
 | `--scope` | `full` | Create and update only. Use `single` for one explicit step. A one-step full pipeline retains `full`. |
 | `--env` | `staging` | Deployment environment for model service: `staging` or `production` |
+
+> **Automation warning** — If you omit `--version` on any command or `--step_names` on create or update, the CLI prints `Missing required argument` and exits with code 0 without performing the operation. Validate these arguments in scripts and check the resulting job with `--status`.
+
+If you request `model_service` while `model_service.release` is false or unset, the scheduler logs a warning and skips that step. If no steps remain, job creation or update fails with `Scheduler queue is empty`.
 
 **Examples**
 
@@ -235,8 +239,8 @@ One action (`--create`, `--delete`, `--clear`, `--retag`) is required. `--create
 | Argument | Description |
 |---|---|
 | `--create` | Build the Docker image locally |
-| `--delete` | Remove the Docker image with the current tag locally |
-| `--clear` | Delete **all** local images for this repository (every tag), then run `docker image prune -f` to clean up dangling images on the host (not limited to this project). With `--push`, also remove that image and **all** its tags from Artifact Registry. |
+| `--delete` | Remove the configured local image tag. With `--push`, also delete the **remote image version and all tags pointing to its digest** in Artifact Registry. |
+| `--clear` | Force-remove all local image IDs found under the selected image name. This can also remove tags in **other repositories** that share those IDs. Then run `docker image prune -f` to remove dangling images across the host. With `--push`, also delete **all versions and tags** of the selected image in Artifact Registry. |
 | `--retag` | Tag an existing local image with a new tag (requires `--src_tag` and `--target_tag`) |
 
 **Scope modifiers**
@@ -252,7 +256,7 @@ One action (`--create`, `--delete`, `--clear`, `--retag`) is required. `--create
 
 | Argument | Description |
 |---|---|
-| `--push` | After the local operation succeeds, sync to Artifact Registry (push image, delete remote tag, or add remote tag) |
+| `--push` | After the local operation succeeds, apply the corresponding action in Artifact Registry. Both `--delete` and `--clear` delete remote images with `--delete-tags`. Review the deletion scope above before running either command. |
 
 **Re-tag arguments**
 
