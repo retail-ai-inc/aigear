@@ -778,5 +778,8 @@ def test_resource_deletions_propagate_command_failure(resource_class, args, meth
     resource = getattr(infra_module, resource_class)(*args)
     with patch(f"{type(resource).__module__}.run_sh", side_effect=RuntimeError("PERMISSION_DENIED")) as run:
         with pytest.raises(RuntimeError, match="PERMISSION_DENIED"):
-            resource.delete()
+            if resource_class == "CloudFunction":
+                resource.delete(wait=True)
+            else:
+                resource.delete()
     assert run.call_args.kwargs["check"] is True

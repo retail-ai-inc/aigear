@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import shutil
+import subprocess
 from pathlib import Path
 
 from aigear.common import run_sh
@@ -161,18 +162,22 @@ class CloudFunction:
         logger.info(f"\n{event}")
 
     def delete(self, wait: bool = False):
+        """Delete the Gen2 function, returning the CLI process when not waiting."""
         command = [
             "gcloud",
-            "run",
-            "services",
+            "functions",
             "delete",
             self.function_name,
+            "--gen2",
             f"--region={self.region}",
             f"--project={self.project_id}",
             "--quiet",
         ]
         if not wait:
-            command.append("--async")
-        run_sh(command, check=True, timeout=600 if wait else 30)
-        state = "deleted" if wait else "deletion initiated (async)"
-        logger.info(f"Cloud Function '{self.function_name}' {state}.")
+            # functions delete has no --async flag. Resolve gcloud.cmd on Windows.
+            command[0] = shutil.which("gcloud") or "gcloud"
+            process = subprocess.Popen(command)
+            logger.info(f"Started deletion process for Cloud Function '{self.function_name}'.")
+            return process
+        run_sh(command, check=True, timeout=600)
+        logger.info(f"Cloud Function '{self.function_name}' deleted.")
