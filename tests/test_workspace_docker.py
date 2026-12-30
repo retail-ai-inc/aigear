@@ -81,8 +81,9 @@ def test_wheel_to_grpc(tmp_path):
         assert not any(
             name.startswith("aigear/template/requirements_") for name in names
         )
+        assert "aigear/template/uv_env/pyproject.toml" not in names
         for item in (
-            "uv_env/pyproject.toml",
+            "uv_env/pyproject.toml.j2",
             "uv_env/pl/pyproject.toml",
             "uv_env/ms/pyproject.toml",
             ".gitignore",

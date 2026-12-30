@@ -72,12 +72,9 @@ class Project:
 
         workspace = root / "uv_env"
         if not (workspace / "pyproject.toml").exists():
-            for relative in (
-                "pl/pyproject.toml",
-                "ms/pyproject.toml",
-                "pyproject.toml",
-            ):
+            for relative in ("pl/pyproject.toml", "ms/pyproject.toml"):
                 self._copy_file(root, f"uv_env/{relative}")
+            self._copy_file(root, "uv_env/pyproject.toml.j2", "uv_env/pyproject.toml")
 
         for pipeline in self.pipeline_versions:
             for step in ("fetch_data", "preprocessing", "training", "model_service"):
@@ -178,7 +175,7 @@ class Project:
                 text.replace("pipeline_version_1", self.pipeline_versions[0]),
                 encoding="utf-8",
             )
-        elif source == "uv_env/pyproject.toml":
+        elif source == "uv_env/pyproject.toml.j2":
             text = template.read_text(encoding="utf-8")
             requirement = "aigear"
             if not self.dev:

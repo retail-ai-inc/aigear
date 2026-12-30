@@ -37,6 +37,8 @@ def test_project_init_creates_scaffold_and_preserves_user_files(
     assert b"\r\n" not in hook.read_bytes()
     hook.write_text("user hook", encoding="utf-8")
     workspace = root / "uv_env"
+    assert not (project._template_path / "uv_env/pyproject.toml").exists()
+    assert not (workspace / "pyproject.toml.j2").exists()
     (workspace / "pyproject.toml").write_text("custom", encoding="utf-8")
     (workspace / "uv.lock").write_text("original", encoding="utf-8")
     assert project.init()
