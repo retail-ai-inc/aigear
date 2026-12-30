@@ -39,13 +39,16 @@ def test_ensure_skips_deploy_when_exists(mock_run_sh):
     mock_perms.assert_called_once()
 
 
-@pytest.mark.parametrize("wait,timeout", [(False, 30), (True, 600)])
+DELETE_COMMAND = [
+    "gcloud", "functions", "delete", "my-fn", "--gen2",
+    "--region=asia-northeast1", "--project=my-project", "--quiet",
+]
+
+
 @patch("aigear.infrastructure.gcp.function.run_sh")
-def test_delete_waits_only_when_requested(mock_run_sh, wait, timeout):
-    _make_function().delete(wait=wait)
-    command = mock_run_sh.call_args.args[0]
-    assert ("--async" in command) is (not wait)
-    assert mock_run_sh.call_args.kwargs == {"check": True, "timeout": timeout}
+def test_delete_waits_for_gen2_function(mock_run_sh):
+    _make_function().delete(wait=True)
+    mock_run_sh.assert_called_once_with(DELETE_COMMAND, check=True, timeout=600)
 
 
 @patch("aigear.infrastructure.gcp.function.run_sh", side_effect=RuntimeError("execution timeout"))
@@ -54,10 +57,13 @@ def test_delete_propagates_timeout(mock_run_sh):
         _make_function().delete(wait=True)
 
 
-@patch("aigear.infrastructure.gcp.function.run_sh")
-def test_delete_defaults_to_async(mock_run_sh):
-    _make_function().delete()
-    assert "--async" in mock_run_sh.call_args.args[0]
+@patch("aigear.infrastructure.gcp.function.shutil.which", return_value="gcloud.cmd")
+@patch("aigear.infrastructure.gcp.function.subprocess.Popen")
+def test_delete_defaults_to_async(mock_popen, mock_which):
+    process = _make_function().delete()
+    mock_popen.assert_called_once_with(["gcloud.cmd", *DELETE_COMMAND[1:]])
+    assert process is mock_popen.return_value
+    process.wait.assert_not_called()
 
 
 def test_function_source_render_refreshes_stale_files(tmp_path, monkeypatch):
